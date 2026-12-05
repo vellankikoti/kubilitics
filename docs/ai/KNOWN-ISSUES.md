@@ -786,3 +786,50 @@ at the next upstream release of the relevant tool.
   Full backend suite (`go build`/`vet`/`test -race`, all packages) and
   frontend (`tsc -p tsconfig.app.json`, `vitest run src/pages` — 72
   passed/1 skipped) clean.
+
+- **Desktop P0 — app unresponsive after closing the window until force-quit
+  and relaunch; verified fix (2026-12-05).** User-reported (multiple Mac
+  users): after clicking the window's close button, the app stays in the
+  Dock, but clicking the Dock icon to reopen it does nothing — the user
+  has to force-quit and relaunch.
+  **Root cause, confirmed by reading the code:**
+  `kubilitics-desktop/src-tauri/src/main.rs`'s window `CloseRequested`
+  handler hides (not closes) the main window — "minimize to tray" by
+  design — but the only code paths that called `window.show()` +
+  `window.set_focus()` again were wired to the tray (menu-bar) icon's
+  click handler, never to `RunEvent::Reopen` (Tauri's event for macOS's
+  `applicationShouldHandleReopen`, fired when the Dock icon is clicked to
+  reactivate a backgrounded app with no visible windows). Clicking the
+  Dock icon after closing the window had no handler at all — the app
+  looked "open" (process alive, Dock icon present) but nothing brought
+  the window back.
+  **Fix:** added a `#[cfg(target_os = "macos")] RunEvent::Reopen` arm
+  that calls the same `window.show()` + `window.set_focus()` the tray
+  handler already used.
+  **Live-verified, not just read**: built a real signed `Kubilitics.app`
+  (`APPLE_SIGNING_IDENTITY` + `npm run build`, hardened runtime, matching
+  production bundling — not the unsigned dev binary) and reproduced the
+  full user flow end to end: launched via `open`, confirmed a real
+  visible window, closed it via the native red close button (window
+  correctly disappears from the OS window list, process stays alive),
+  clicked the Dock icon, confirmed the window reappears, and confirmed it
+  is genuinely responsive — not just visually present — by clicking
+  through to open a cluster and land on a fully interactive Dashboard
+  (real navigation, not a frozen screenshot). Quit via the app's own menu
+  afterward; confirmed the backend/brain sidecars shut down cleanly with
+  no orphaned processes (the existing `RunEvent::Exit` cleanup, unaffected
+  by this change, still works).
+  **A false lead ruled out before shipping, not just assumed away**:
+  testing this first against the unsigned `cargo tauri dev` binary (not a
+  proper `.app` bundle) reproduced a DIFFERENT, more severe symptom —
+  `Reopen` fired correctly and `window.show()`/`set_focus()` both
+  returned success and `is_visible()` reported `true`, yet no window
+  ever appeared on screen at all (confirmed via both the OS window list
+  and Mission Control showing zero windows for the process). Rebuilding
+  as a real signed bundle and testing again showed this did NOT
+  reproduce there — the dev-mode-only symptom was a `cargo run`
+  dev-tooling artifact (likely related to running an unsigned, unbundled
+  binary outside normal LaunchServices registration), not a defect
+  reachable by real users running the signed, bundled, distributed app.
+  Recorded here specifically so a future session doesn't mistake dev-mode
+  testing for production verification on this exact bug again.
