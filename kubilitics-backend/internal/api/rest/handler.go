@@ -1283,11 +1283,11 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	var roleBindings *rbacv1.RoleBindingList
 	var clusterRoleBindings *rbacv1.ClusterRoleBindingList
 	var hpas *autoscalingv2.HorizontalPodAutoscalerList
-	var limitRanges *corev1.LimitRangeList              // not informer-tracked; stays typed+live
-	var resourceQuotas *corev1.ResourceQuotaList         // not informer-tracked; stays typed+live
+	var limitRanges *corev1.LimitRangeList       // not informer-tracked; stays typed+live
+	var resourceQuotas *corev1.ResourceQuotaList // not informer-tracked; stays typed+live
 	var pdbs *policyv1.PodDisruptionBudgetList
-	var priorityClasses *schedulingv1.PriorityClassList // not informer-tracked; stays typed+live
-	var mutatingWebhooks *admissionregistrationv1.MutatingWebhookConfigurationList   // not informer-tracked; stays typed+live
+	var priorityClasses *schedulingv1.PriorityClassList                                // not informer-tracked; stays typed+live
+	var mutatingWebhooks *admissionregistrationv1.MutatingWebhookConfigurationList     // not informer-tracked; stays typed+live
 	var validatingWebhooks *admissionregistrationv1.ValidatingWebhookConfigurationList // not informer-tracked; stays typed+live
 
 	// cachedList is a per-goroutine helper: informer cache first (Headlamp/Lens
