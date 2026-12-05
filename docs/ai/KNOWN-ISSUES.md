@@ -833,3 +833,40 @@ at the next upstream release of the relevant tool.
   reachable by real users running the signed, bundled, distributed app.
   Recorded here specifically so a future session doesn't mistake dev-mode
   testing for production verification on this exact bug again.
+
+- **"Checking connection…" never resolving — root-caused live and fixed
+  (2026-12-05).** User-reported: a registered cluster can show "Checking
+  connection…" on the cluster picker forever — no competitor tool has an
+  equivalent indefinite spinner.
+  **Root cause, confirmed via a real reproduction, not guessed:** found
+  while live-testing the desktop reopen fix (above) — two registered
+  clusters (`kind-kong-workshop`, `kind-nightshift-dev`) whose kubeconfig
+  contexts no longer existed were logged as skipped at startup
+  (`LoadClustersFromRepo`: `"failed to build config: context ... does not
+  exist"`), and on the actual running instance they were stuck showing
+  "Checking connection…" indefinitely. Traced to
+  `cmd/server/main.go`'s reachability checker
+  (`discoveryMgr.SetReachabilityChecker`): when `clusterService.GetClient`
+  fails — which it always will for a cluster with no live client, exactly
+  this orphaned-context case — it returned a bare
+  `ReachabilityStatus{Reachable: false}`, leaving `LastCheckedAt` at its
+  zero value. `ClusterPickerPage.tsx`'s merge logic
+  (`!r.last_checked_at ? 'checking' : r.reachable ? 'reachable' :
+  'unreachable'`) can't tell "never checked yet" apart from "checked, no
+  client exists" — both read as a zero/absent timestamp — so this
+  category of cluster was permanently misclassified as "still checking"
+  instead of settling to "Unreachable."
+  **Fix:** "no live client" is itself a definitive, real-time
+  reachability result, not an absence of one — `newReachabilityChecker`
+  (extracted to `cmd/server/reachability_checker.go` for testability) now
+  returns `LastCheckedAt: time.Now()` and the `GetClient` error as
+  `LastError` on this path, so the frontend correctly resolves to
+  "Unreachable" instead of spinning forever. The success path (a client
+  does exist) is unchanged.
+  Regression test:
+  `reachability_checker_test.go`'s
+  `TestNewReachabilityChecker_NoClientGetsRealTimestampNotZeroValue`,
+  against a narrow `clientGetter` fake (not the full `ClusterService`
+  interface) asserting `LastCheckedAt` is a real, current timestamp and
+  `LastError` is populated. Full backend suite (`go build`/`vet`/`test
+  -race`, all packages) clean.
