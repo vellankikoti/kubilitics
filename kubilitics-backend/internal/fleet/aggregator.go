@@ -37,18 +37,15 @@ func AggregateCluster(snapshot *graph.GraphSnapshot) *ClusterMetrics {
 	}
 
 	// --- SPOF count and critical count ---
-	// A resource is a SPOF when: replicas <= 1, no HPA, and has dependents (fanIn > 0).
-	// A resource is critical when its pre-computed criticality score >= 70.
+	// Canonical rules: graph.GraphSnapshot.IsSPOF and graph.CriticalityLevel
+	// (this used to inline its own >=70 cutoff, one unit off from the
+	// canonical >70 threshold at the exact boundary score).
 	for key := range snapshot.Nodes {
-		replicas := snapshot.NodeReplicas[key]
-		hasHPA := snapshot.NodeHasHPA[key]
-		fanIn := len(snapshot.Reverse[key])
-
-		if replicas <= 1 && !hasHPA && fanIn > 0 {
+		if snapshot.IsSPOF(key) {
 			m.SPOFCount++
 		}
 
-		if snapshot.NodeScores[key] >= 70.0 {
+		if graph.CriticalityLevel(snapshot.NodeScores[key]) == "critical" {
 			m.CriticalCount++
 		}
 	}

@@ -776,40 +776,58 @@ func (h *Handler) ListClusters(w http.ResponseWriter, r *http.Request) {
 		respondErrorWithRequestID(w, r, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
 		return
 	}
-	// BE-AUTHZ-001: Filter clusters by user permissions if auth enabled
-	if h.cfg.AuthMode != "" && h.cfg.AuthMode != "disabled" && h.repo != nil {
-		claims := auth.ClaimsFromContext(r.Context())
-		if claims != nil {
-			// Admin sees all clusters
-			if claims.Role == auth.RoleAdmin {
-				respondJSON(w, http.StatusOK, clusters)
-				return
-			}
-			// Get user's cluster permissions — fail-closed: on DB error return empty list, not all clusters.
-			perms, err := h.repo.ListClusterPermissionsByUser(r.Context(), claims.UserID)
-			if err != nil {
-				requestID := logger.FromContext(r.Context())
-				respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError,
-					"failed to query cluster permissions", requestID)
-				return
-			}
-			permMap := make(map[string]bool)
-			for _, p := range perms {
-				permMap[p.ClusterID] = true
-			}
-			// Filter: user sees clusters they have explicit permission for, or all if no permissions set (backward compat)
-			if len(permMap) > 0 {
-				filtered := make([]*models.Cluster, 0, len(clusters))
-				for _, c := range clusters {
-					if permMap[c.ID] {
-						filtered = append(filtered, c)
-					}
-				}
-				clusters = filtered
-			}
-		}
+	clusters, filterErr := h.filterClustersByUserPermission(r.Context(), clusters)
+	if filterErr != nil {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError,
+			"failed to query cluster permissions", requestID)
+		return
 	}
 	respondJSON(w, http.StatusOK, clusters)
+}
+
+// filterClustersByUserPermission applies BE-AUTHZ-001's per-user cluster
+// visibility rule. Every handler that returns "the list of clusters" must
+// call this — GetFleetOverview used to call clusterService.ListClusters
+// directly with no filtering at all, so in auth-enabled mode the Fleet page
+// could show clusters the sidebar/header cluster list correctly hid from a
+// non-admin user, a real scope mismatch (not just staleness) between the
+// two surfaces. Extracted here instead of left inlined in ListClusters so
+// it can't drift between callers again.
+func (h *Handler) filterClustersByUserPermission(ctx context.Context, clusters []*models.Cluster) ([]*models.Cluster, error) {
+	if h.cfg == nil || h.cfg.AuthMode == "" || h.cfg.AuthMode == "disabled" || h.repo == nil {
+		return clusters, nil
+	}
+	claims := auth.ClaimsFromContext(ctx)
+	if claims == nil {
+		return clusters, nil
+	}
+	// Admin sees all clusters
+	if claims.Role == auth.RoleAdmin {
+		return clusters, nil
+	}
+	// Fail-closed: on DB error, caller must treat this as a hard error, not
+	// silently fall back to the unfiltered list.
+	perms, err := h.repo.ListClusterPermissionsByUser(ctx, claims.UserID)
+	if err != nil {
+		return nil, err
+	}
+	permMap := make(map[string]bool, len(perms))
+	for _, p := range perms {
+		permMap[p.ClusterID] = true
+	}
+	// Backward compat: no permissions configured for this user at all ->
+	// see everything, same as before BE-AUTHZ-001 shipped.
+	if len(permMap) == 0 {
+		return clusters, nil
+	}
+	filtered := make([]*models.Cluster, 0, len(clusters))
+	for _, c := range clusters {
+		if permMap[c.ID] {
+			filtered = append(filtered, c)
+		}
+	}
+	return filtered, nil
 }
 
 // DiscoverClusters handles GET /clusters/discover

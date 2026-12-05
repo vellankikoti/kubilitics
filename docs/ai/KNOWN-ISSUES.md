@@ -870,3 +870,32 @@ at the next upstream release of the relevant tool.
   interface) asserting `LastCheckedAt` is a real, current timestamp and
   `LastError` is populated. Full backend suite (`go build`/`vet`/`test
   -race`, all packages) clean.
+
+- **Fleet page cluster list could disagree with sidebar/header cluster
+  list (2026-10-24, committed 2026-12-05).** User-reported: "so many
+  discrepancies... couldn't understand which one is true." Two separate,
+  pre-existing root causes:
+  1. `GetFleetOverview`/`GetFleetSearch` (`internal/api/rest/fleet.go`)
+     called `clusterService.ListClusters` directly, skipping the
+     BE-AUTHZ-001 per-user permission filter `ListClusters` (the
+     sidebar/header's source) applies — in auth-enabled mode, a
+     non-admin user's Fleet page could show clusters the sidebar
+     correctly hid. Fixed by extracting the filter into
+     `Handler.filterClustersByUserPermission` and calling it from all
+     three call sites, so they can't drift again. Regression test:
+     `TestGetFleetOverview_AppliesSamePermissionFilterAsListClusters`.
+  2. The two frontend hooks backing these surfaces
+     (`useClustersFromBackend` for the sidebar/header, `useFleetOverview`
+     for Fleet) hit different endpoints with no shared cache, and had
+     asymmetric polling — Fleet self-heals every 30s, the sidebar/header
+     hook only refetched on mount/focus/manual invalidation. Fixed by
+     giving `useClustersFromBackend` the same 30s `refetchInterval`.
+  Also closed out the last two stragglers from the same-day graph-
+  canonicalization sweep (`a685468e`): `internal/fleet/aggregator.go`
+  and `comparison.go` inlined their own SPOF/criticality cutoffs
+  (`replicas <= 1 && !hasHPA && fanIn > 0`, `score >= 70.0`) instead of
+  using the canonical `graph.GraphSnapshot.IsSPOF`/`CriticalityLevel` —
+  one of these was off by one at the exact boundary score (`>= 70` vs.
+  the canonical `> 70`). Now both call the canonical implementation.
+  Full backend suite (`go build`/`vet`/`test -race` on the touched
+  packages) and frontend `tsc` clean.

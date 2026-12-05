@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
+	"github.com/kubilitics/kubilitics-backend/internal/auth"
+	"github.com/kubilitics/kubilitics-backend/internal/config"
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
 )
@@ -280,5 +283,53 @@ func TestGetFleetOverview_SingleRequestServesArbitraryClusterCount(t *testing.T)
 	}
 	if resp.Totals.Pods != n*10 {
 		t.Fatalf("totals.Pods = %d, want %d", resp.Totals.Pods, n*10)
+	}
+}
+
+// TestGetFleetOverview_AppliesSamePermissionFilterAsListClusters locks in a
+// real bug found via live investigation: GetFleetOverview used to call
+// clusterService.ListClusters directly with no BE-AUTHZ-001 filtering at
+// all, so in auth-enabled mode a non-admin user's Fleet page could show
+// clusters the sidebar/header cluster list (ListClusters) correctly hid —
+// a genuine data-scope mismatch between the two surfaces, not just a
+// staleness/caching gap. Both handlers must now agree on the same set.
+func TestGetFleetOverview_AppliesSamePermissionFilterAsListClusters(t *testing.T) {
+	repo := setupTestRepoForAuth(t)
+	defer repo.Close()
+
+	userID := uuid.New().String()
+	password := "Xy9$mK2#pQ7@vN4&wL8*zR5!tB3"
+	hashedPassword, _ := auth.HashPassword(password)
+	user := &models.User{ID: userID, Username: "testuser", PasswordHash: hashedPassword, Role: auth.RoleViewer}
+	repo.CreateUser(context.Background(), user)
+
+	cluster1 := &models.Cluster{ID: uuid.New().String(), Name: "cluster1", Context: "ctx1", Status: "connected"}
+	cluster2 := &models.Cluster{ID: uuid.New().String(), Name: "cluster2", Context: "ctx2", Status: "connected"}
+
+	perm := &models.ClusterPermission{ID: uuid.New().String(), UserID: userID, ClusterID: cluster1.ID, Role: auth.RoleViewer}
+	repo.CreateClusterPermission(context.Background(), perm)
+
+	cs := &fleetMockClusterService{mockClusterService: mockClusterService{clusters: []*models.Cluster{cluster1, cluster2}}}
+	cfg := &config.Config{AuthMode: "required", AuthJWTSecret: "test-secret-key-minimum-32-characters-long"}
+	handler := NewHandler(cs, nil, cfg, nil, &mockEventsService{}, nil, nil, nil, nil, repo, nil, nil)
+
+	claims := &auth.Claims{UserID: userID, Username: "testuser", Role: auth.RoleViewer}
+	req := httptest.NewRequest(http.MethodGet, "/fleet/overview", nil)
+	req = req.WithContext(auth.WithClaims(req.Context(), claims))
+	rec := httptest.NewRecorder()
+	handler.GetFleetOverview(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GetFleetOverview status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp FleetOverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Clusters) != 1 {
+		t.Fatalf("Fleet overview must be filtered to the 1 permitted cluster, got %d: %+v", len(resp.Clusters), resp.Clusters)
+	}
+	if resp.Clusters[0].ID != cluster1.ID {
+		t.Errorf("expected cluster1 (%s), got %s", cluster1.ID, resp.Clusters[0].ID)
 	}
 }
