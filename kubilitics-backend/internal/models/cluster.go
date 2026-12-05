@@ -89,6 +89,18 @@ type ClusterSummary struct {
 	InformerCachesSynced int `json:"informer_caches_synced,omitempty"`
 	InformerCachesTotal  int `json:"informer_caches_total,omitempty"`
 
+	// InformerResyncing is true when at least one of this cluster's cached
+	// resource kinds has had a watch-drop (connection blip, API server
+	// restart) within the last ~30s and is plausibly mid-relist right now
+	// (InformerManager.IsResyncing). HasSynced()/SyncProgress() cannot show
+	// this — client-go's informers only ever flip sync-state false→true and
+	// stay true forever once synced, even across a later watch drop — so
+	// without this field, a cluster silently relisting after a connection
+	// blip looks identical to one that's been rock-solid the whole time.
+	// Omitted (false, default zero value) is the common case; frontend
+	// wiring for a "resyncing" badge is a follow-up, not part of this field.
+	InformerResyncing bool `json:"informer_resyncing,omitempty"`
+
 	// Reachable is true when the live cluster fetch succeeded. False when the
 	// apiserver is down, kubeconfig rotated, or the network is unreachable —
 	// counts may still be non-zero if they come from the last-known-good cache

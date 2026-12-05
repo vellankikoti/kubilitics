@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apiextensionsinformers "k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -51,7 +53,7 @@ type InformerManager struct {
 	// once EVERY kind on the main factory has finished — see SyncProgress's
 	// doc comment for why that distinction matters to the UI.
 	informers map[string]cache.SharedIndexInformer
-	synced atomic.Bool // true after the MAIN factory's WaitForCacheSync succeeds
+	synced    atomic.Bool // true after the MAIN factory's WaitForCacheSync succeeds
 	// crdFactory is a separate SharedInformerFactory for CustomResourceDefinition:
 	// apiextensions.k8s.io isn't part of kubernetes.Interface, so it needs its own
 	// clientset. nil if that clientset failed to construct — CRDs then keep using
@@ -104,6 +106,22 @@ type InformerManager struct {
 	// regression-tested isolation behavior (informer_coverage_gap_test.go).
 	auxFactories []*auxInformerFactory
 	auxByKind    map[string]*auxInformerFactory
+
+	// watchErrMu/watchErrorAt guard a mid-session watch-drop visibility
+	// gap: client-go's reflector relists and resumes automatically on a
+	// watch error (SetWatchErrorHandler below), so HasSynced()/
+	// SyncProgress() stay permanently "fully synced" throughout — they're
+	// sticky once true, by client-go's own design — giving zero signal
+	// that a kind is momentarily relisting rather than freshly healthy.
+	// Each handler call records when; IsResyncing reports kinds with a
+	// recent-enough error that a relist is plausibly still in flight. This
+	// is a visibility fix, not a correctness one: the cache itself already
+	// keeps serving its last-known-good snapshot during a relist (same
+	// cache-first guarantee this file provides everywhere else), bounded
+	// by the existing liveListTimeout fallback if a caller bypasses the
+	// cache entirely — see docs/ai/KNOWN-ISSUES.md's slow-connect entry.
+	watchErrMu   sync.Mutex
+	watchErrorAt map[string]time.Time
 }
 
 // syncableFactory is the subset of a generated SharedInformerFactory's
@@ -196,13 +214,14 @@ func NewInformerManager(client *Client) *InformerManager {
 	factory := informers.NewSharedInformerFactory(client.Clientset, 5*time.Minute)
 
 	im := &InformerManager{
-		client:    client,
-		factory:   factory,
-		stopCh:    make(chan struct{}),
-		handlers:  make(map[string]ResourceEventHandler),
-		stores:    make(map[string]cache.Indexer),
-		informers: make(map[string]cache.SharedIndexInformer),
-		auxByKind: make(map[string]*auxInformerFactory),
+		client:       client,
+		factory:      factory,
+		stopCh:       make(chan struct{}),
+		handlers:     make(map[string]ResourceEventHandler),
+		stores:       make(map[string]cache.Indexer),
+		informers:    make(map[string]cache.SharedIndexInformer),
+		auxByKind:    make(map[string]*auxInformerFactory),
+		watchErrorAt: make(map[string]time.Time),
 	}
 
 	// client.Config is nil for test-only clients (NewClientForTest) — apiextensionsclientset.NewForConfig
@@ -373,6 +392,20 @@ func (im *InformerManager) Start(ctx context.Context) error {
 			im.auxFactories = append(im.auxFactories, aux)
 			im.auxByKind["ResourceSlice"] = aux
 			im.auxByKind["DeviceClass"] = aux
+		}
+	}
+
+	// Wire a watch-error handler for every informer BEFORE starting any
+	// factory — SetWatchErrorHandler returns an error once an informer has
+	// already started, so this must happen here, not after Start(). See
+	// the watchErrMu/watchErrorAt field comment and recordWatchError.
+	for kind, inf := range im.informers {
+		k := kind
+		if err := inf.SetWatchErrorHandler(func(r *cache.Reflector, watchErr error) {
+			im.recordWatchError(k, watchErr)
+			cache.DefaultWatchErrorHandler(context.Background(), r, watchErr)
+		}); err != nil {
+			log.Printf("informer manager: could not install watch-error handler for %s: %v (watch-drop visibility degraded for this kind only)", k, err)
 		}
 	}
 
@@ -667,6 +700,44 @@ func (im *InformerManager) SyncProgress() (synced int, total int) {
 	return synced, total
 }
 
+// recordWatchError timestamps a watch-drop for `kind`, read by IsResyncing.
+func (im *InformerManager) recordWatchError(kind string, err error) {
+	log.Printf("informer manager: watch error for %s, relisting: %v", kind, err)
+	im.watchErrMu.Lock()
+	im.watchErrorAt[kind] = time.Now()
+	im.watchErrMu.Unlock()
+}
+
+// resyncVisibilityWindow bounds how long a recorded watch error keeps a kind
+// flagged by IsResyncing. A `var` so tests don't need real sleeps. client-go's
+// reflector relists and resumes on its own (that recovery is NOT what this
+// fixes — see the watchErrMu field comment); this window exists only so a
+// one-off blip eventually stops being reported once the relist has almost
+// certainly finished, without needing a separate "recovered" callback (watch
+// error handlers only fire on failure, never on success).
+var resyncVisibilityWindow = 30 * time.Second
+
+// IsResyncing reports whether any informer kind has had a watch error
+// within resyncVisibilityWindow — i.e. a relist is plausibly still in
+// flight for that kind. Unlike HasSynced()/SyncProgress(), which only ever
+// go from false to true and then stay true forever (client-go's own
+// contract), this can meaningfully flip back to false once a kind's
+// relist(s) stop recurring.
+func (im *InformerManager) IsResyncing() bool {
+	if im == nil {
+		return false
+	}
+	cutoff := time.Now().Add(-resyncVisibilityWindow)
+	im.watchErrMu.Lock()
+	defer im.watchErrMu.Unlock()
+	for _, at := range im.watchErrorAt {
+		if at.After(cutoff) {
+			return true
+		}
+	}
+	return false
+}
+
 // kindSynced reports whether the specific store key's backing informer has
 // completed its initial sync — CustomResourceDefinition checks crdSynced
 // (its own, separately-tracked factory), everything else checks the main
@@ -901,17 +972,27 @@ func (im *InformerManager) ListFromCacheWithPagination(resourceType, namespace s
 	}
 	descending := strings.ToLower(sortOrder) == "desc"
 
-	// PERF (10K campaign P1): name/namespace/creationTimestamp — the default
-	// sort and the two most common explicit ones — are available directly on
-	// every runtime.Object via metav1.Object, with no reflection-based
-	// ToUnstructured conversion required. Filter+sort+paginate on the typed
-	// objects first, and convert only the page actually being returned, so a
-	// request's cost scales with `limit`, not with total cluster object
-	// count. Exotic computed sort keys (status.phase, restarts, etc.) still
-	// need resource-specific nested-field access and fall back to the
-	// original full-conversion path unchanged below.
+	// PERF (10K campaign P1, extended 2026-12-05): name/namespace/
+	// creationTimestamp — the default sort and the two most common explicit
+	// ones — are available directly on every runtime.Object via
+	// metav1.Object, with no reflection-based ToUnstructured conversion
+	// required. Filter+sort+paginate on the typed objects first, and
+	// convert only the page actually being returned, so a request's cost
+	// scales with `limit`, not with total cluster object count.
+	//
+	// The 10K campaign originally left status.phase/restarts/spec.nodeName/
+	// status.podIP/spec.replicas/status.replicas/status.readyReplicas on the
+	// slow reflection path as "exotic." In practice these are the Status,
+	// Restarts, Node, and Pod IP columns on the Pods page and the Replicas
+	// column on Deployments/StatefulSets/DaemonSets/ReplicaSets — the
+	// second-most-clicked sort after Name on those pages, not actually
+	// exotic. Extended the same fast-path mechanism to cover them via a
+	// typed field extraction (extractTypedSortField below) instead of
+	// reflection, so they now scale with `limit` too.
 	switch normalizedSortBy {
-	case "name", "namespace", "creationtimestamp":
+	case "name", "namespace", "creationtimestamp",
+		"status", "status.phase", "status.podip", "spec.nodename", "restarts",
+		"spec.replicas", "status.replicas", "status.readyreplicas":
 		return listFromCacheTypedFastPath(rawItems, namespace, search, normalizedSortBy, descending, offset, limit)
 	}
 
@@ -1056,6 +1137,80 @@ type typedEntry struct {
 	name      string
 	namespace string
 	created   time.Time
+	sortStr   string // populated only for the sortBy key actually requested
+	sortInt   int64  // populated only for the sortBy key actually requested
+}
+
+// extractTypedSortField reads the one field `sortBy` needs directly off the
+// concrete typed object (Pod/Deployment/StatefulSet/DaemonSet/ReplicaSet),
+// avoiding the ToUnstructured reflection the slow path pays for every item.
+// Returns ("", 0) for a sortBy/kind combination that doesn't apply (e.g.
+// "spec.replicas" on a DaemonSet, which has no replica count) — same
+// degenerate zero-value behavior the unstructured slow path already had for
+// a missing field, so this is not a regression, just a faster path to the
+// same answer.
+func extractTypedSortField(item interface{}, sortBy string) (strVal string, intVal int64) {
+	switch sortBy {
+	case "status", "status.phase":
+		if pod, ok := item.(*corev1.Pod); ok {
+			strVal = string(pod.Status.Phase)
+		}
+	case "status.podip":
+		if pod, ok := item.(*corev1.Pod); ok {
+			strVal = pod.Status.PodIP
+		}
+	case "spec.nodename":
+		if pod, ok := item.(*corev1.Pod); ok {
+			strVal = pod.Spec.NodeName
+		}
+	case "restarts":
+		if pod, ok := item.(*corev1.Pod); ok {
+			for _, cs := range pod.Status.ContainerStatuses {
+				intVal += int64(cs.RestartCount)
+			}
+		}
+	case "spec.replicas":
+		switch obj := item.(type) {
+		case *appsv1.Deployment:
+			if obj.Spec.Replicas != nil {
+				intVal = int64(*obj.Spec.Replicas)
+			}
+		case *appsv1.StatefulSet:
+			if obj.Spec.Replicas != nil {
+				intVal = int64(*obj.Spec.Replicas)
+			}
+		case *appsv1.ReplicaSet:
+			if obj.Spec.Replicas != nil {
+				intVal = int64(*obj.Spec.Replicas)
+			}
+		}
+	case "status.replicas":
+		switch obj := item.(type) {
+		case *appsv1.Deployment:
+			intVal = int64(obj.Status.Replicas)
+		case *appsv1.StatefulSet:
+			intVal = int64(obj.Status.Replicas)
+		case *appsv1.DaemonSet:
+			intVal = int64(obj.Status.CurrentNumberScheduled)
+		case *appsv1.ReplicaSet:
+			intVal = int64(obj.Status.Replicas)
+		}
+	case "status.readyreplicas":
+		switch obj := item.(type) {
+		case *appsv1.Deployment:
+			intVal = int64(obj.Status.ReadyReplicas)
+		case *appsv1.StatefulSet:
+			intVal = int64(obj.Status.ReadyReplicas)
+		case *appsv1.DaemonSet:
+			intVal = int64(obj.Status.NumberReady)
+		case *appsv1.ReplicaSet:
+			intVal = int64(obj.Status.ReadyReplicas)
+		}
+	}
+	// "status"/"status.phase" on a Pod falls back to the Pod's name when
+	// phase is empty, matching the slow path's existing getNStr fallback —
+	// applied by the caller below, not here, since it needs entries[i].name.
+	return strVal, intVal
 }
 
 // listFromCacheTypedFastPath implements the name/namespace/creationTimestamp
@@ -1085,11 +1240,21 @@ func listFromCacheTypedFastPath(rawItems []interface{}, namespace, search, sortB
 			}
 		}
 
+		sortStr, sortInt := extractTypedSortField(item, sortBy)
+		if (sortBy == "status" || sortBy == "status.phase") && sortStr == "" {
+			// Matches the slow (unstructured) path's existing fallback:
+			// an empty phase sorts by name instead of collapsing every
+			// empty-phase item to the same key.
+			sortStr = name
+		}
+
 		entries = append(entries, typedEntry{
 			obj:       item,
 			name:      name,
 			namespace: ns,
 			created:   accessor.GetCreationTimestamp().Time,
+			sortStr:   sortStr,
+			sortInt:   sortInt,
 		})
 	}
 
@@ -1114,6 +1279,18 @@ func listFromCacheTypedFastPath(rawItems []interface{}, namespace, search, sortB
 				less = tieBreak(i, j)
 			} else {
 				less = entries[i].created.Before(entries[j].created)
+			}
+		case "status", "status.phase", "status.podip", "spec.nodename":
+			if entries[i].sortStr == entries[j].sortStr {
+				less = tieBreak(i, j)
+			} else {
+				less = entries[i].sortStr < entries[j].sortStr
+			}
+		case "restarts", "spec.replicas", "status.replicas", "status.readyreplicas":
+			if entries[i].sortInt == entries[j].sortInt {
+				less = tieBreak(i, j)
+			} else {
+				less = entries[i].sortInt < entries[j].sortInt
 			}
 		default: // "name"
 			if entries[i].name == entries[j].name {

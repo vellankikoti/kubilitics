@@ -300,6 +300,15 @@ export default function Nodes() {
  const tableContainerRef = useRef<HTMLDivElement>(null);
  const nodes: Node[] = useMemo(() => (isConnected ? ((data?.allItems ?? []) as NodeResource[]).map(transformNodeResource) : []), [isConnected, data?.allItems]);
 
+ // Per-node pod counts need to see every pod's spec.nodeName, so this can't
+ // be served from Pods.tsx's own (now paginated) query — it's a genuine
+ // aggregate that only a backend count-only endpoint could serve without an
+ // unbounded fetch. Scoped-out of the frontend list-pagination fix
+ // (2026-12-05, kubilitics-frontend P1 scale audit): a backend aggregate
+ // (e.g. pod counts grouped by node, returned from the cluster summary or a
+ // dedicated endpoint) is the real fix and needs backend work, tracked
+ // separately. This remains the one unbounded full-pod-list fetch left in
+ // the app after that fix — same behavior as before, not worsened.
  const podsListQuery = useK8sResourceList<KubernetesResource & { spec?: { nodeName?: string } }>('pods', undefined, { limit: 5000, enabled: isConnected });
  const podCountByNode = useMemo(() => {
  const items = podsListQuery.data?.items ?? [];

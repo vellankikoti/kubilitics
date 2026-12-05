@@ -48,10 +48,10 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { SecretIcon } from '@/components/icons/KubernetesIcons';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
-import { usePaginatedResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
@@ -178,7 +178,12 @@ function mapSecret(s: K8sSecret): Secret {
 export default function Secrets() {
  const navigate = useNavigate();
  const { isConnected } = useConnectionStatus();
- const { data, isLoading, isError, refetch } = usePaginatedResourceList<K8sSecret>('secrets');
+ // Kept bounded at the hook's existing FULL_LIST_LIMIT — feeds the stats
+ // cards below, which need a cluster-wide view, not just the current page.
+ // The P0 risk this fix addresses is the ROW-RENDERING path below, which
+ // now uses real server-side pagination instead of rendering from this
+ // full list.
+ const { data, isLoading: statsIsLoading, isError: statsIsError, refetch: statsRefetch } = usePaginatedResourceList<K8sSecret>('secrets');
  const deleteResource = useDeleteK8sResource('secrets');
  const createResource = useCreateK8sResource('secrets');
  const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; item: Secret | null; bulk?: boolean }>({ open: false, item: null });
@@ -204,6 +209,40 @@ export default function Secrets() {
  const currentClusterId = useActiveClusterId();
  const clusterId = currentClusterId ?? null;
 
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
+ // Server-side pagination path for the rendered rows — bounded regardless
+ // of cluster size. Stats above intentionally still use the full list.
+ const {
+   data: serverItems,
+   isLoading: rowsServerIsLoading,
+   isError: rowsServerIsError,
+   isFetching: rowsServerIsFetching,
+   dataUpdatedAt: rowsServerDataUpdatedAt,
+   refetch: rowsServerRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<K8sSecret>('secrets', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+ const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
+ const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
+ const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
+ const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const rowItems: K8sSecret[] = useMemo(() => {
+   return isBackendAvailable && isConnected ? serverItems : [];
+ }, [isBackendAvailable, serverItems, isConnected]);
+
  // eslint-disable-next-line react-hooks/exhaustive-deps
  const allItems = (data?.allItems ?? []) as K8sSecret[];
  const items: Secret[] = useMemo(() => (isConnected ? allItems.map(mapSecret) : []), [isConnected, allItems]);
@@ -222,6 +261,10 @@ export default function Secrets() {
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter.
+ return rowItems.map(mapSecret);
+ }
  return items.filter((item) => {
  const q = debouncedSearch.toLowerCase();
  const matchesSearch = !q ||
@@ -230,7 +273,7 @@ export default function Secrets() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [items, debouncedSearch, selectedNamespaces]);
+ }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<Secret>[] = useMemo(
  () => [
@@ -268,6 +311,12 @@ export default function Secrets() {
  hasActiveFilters,
  } = useTableFiltersAndSort(itemsAfterSearchAndNs, { columns: tableConfig, defaultSortKey: 'name', defaultSortOrder: 'asc' });
 
+ // Push the user's column-header sort down to the server so pagination stays correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
  const columnVisibility = useColumnVisibility({
  tableId: 'secrets',
  columns: SECRETS_COLUMNS_FOR_VISIBILITY,
@@ -299,15 +348,16 @@ export default function Secrets() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = filteredItems.length;
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredItems.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredItems IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((s) => ({
@@ -362,7 +412,14 @@ export default function Secrets() {
  setPageIndex(0);
  };
 
- const pagination = {
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No secrets' : undefined),
+ dataUpdatedAt,
+ isFetching,
+ }
+ : {
  rangeLabel:
  totalFiltered > 0
  ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}`
@@ -374,8 +431,8 @@ export default function Secrets() {
  currentPage: safePageIndex + 1,
  totalPages: Math.max(1, totalPages),
  onPageChange: (p: number) => setPageIndex(Math.max(0, Math.min(p - 1, totalPages - 1))),
- dataUpdatedAt: (data as unknown as Record<string, unknown>)?.dataUpdatedAt,
- isFetching: isLoading,
+ dataUpdatedAt,
+ isFetching,
  };
 
  const groupedOnPage = useMemo(() => {
@@ -495,7 +552,7 @@ data: {}
  resourceCount={filteredItems.length}
  subtitle={namespaceCount > 0 ? `across ${namespaceCount} namespaces` : undefined}
  demoMode={!isConnected}
- dataUpdatedAt={(data as unknown as Record<string, unknown>)?.dataUpdatedAt as number | undefined}
+ dataUpdatedAt={dataUpdatedAt}
  isLoading={isLoading}
  onRefresh={() => refetch()}
  createLabel="Create"

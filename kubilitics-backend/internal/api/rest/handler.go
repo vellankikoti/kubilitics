@@ -2274,6 +2274,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	}
 	if im != nil {
 		summary.InformerCachesSynced, summary.InformerCachesTotal = im.SyncProgress()
+		summary.InformerResyncing = im.IsResyncing()
 	}
 	// Phase I-B: surface partial-data fetches instead of silently reporting
 	// 0 for a resource type that actually failed to load (vs. a cluster that

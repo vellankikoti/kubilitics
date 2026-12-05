@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { PageLayout } from '@/components/layout/PageLayout';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import {
  Search, Filter, RefreshCw, RotateCw, MoreHorizontal, CheckCircle2, XCircle, Clock, Loader2, WifiOff, Plus,
  ChevronDown, ChevronRight, CheckSquare, Trash2, Briefcase, FileText, List, Layers, Box, Gauge,
@@ -13,14 +14,14 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { useK8sResourceList, useDeleteK8sResource, usePatchK8sResource, useCreateK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { useK8sResourceList, useServerPaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, useCreateK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
 import { postJobRetry } from '@/services/backendApiClient';
 import { DeleteConfirmDialog, MetricBar, parseCpu, parseMemory, calculatePodResourceMax } from '@/components/resources';
 import { ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ResourceCommandBar, resourceTableRowClassName, ROW_MOTION, StatusPill, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, AgeCell, TableEmptyState, TableErrorState, ListPageLoadingShell, CopyNameDropdownItem, NamespaceBadge, NamespaceFilter, ResourceListTableToolbar } from '@/components/list';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useWorkloadMetricsMap } from '@/hooks/useWorkloadMetricsMap';
@@ -183,23 +184,64 @@ export default function Jobs() {
  const [pageSize, setPageSize] = useState(10);
  const [pageIndex, setPageIndex] = useState(0);
 
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+ const debouncedSearch = useDebouncedValue(searchQuery, 250);
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
  const { isConnected } = useConnectionStatus();
  const backendBaseUrl = getEffectiveBackendBaseUrl(useBackendConfigStore((s) => s.backendBaseUrl));
  const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
  const activeCluster = useActiveCluster();
  const currentClusterId = useActiveClusterId();
  const clusterId = currentClusterId ?? null;
- const { data, isLoading, isError, isFetching, dataUpdatedAt, refetch } = useK8sResourceList<JobResource>('jobs', undefined, { limit: 5000 });
+
+ // Server-side pagination path (backend + informer cache) — avoids ever
+ // fetching the full unbounded resource list for this kind.
+ const {
+   data: serverItems,
+   isLoading: serverIsLoading,
+   isError: serverIsError,
+   isFetching: serverIsFetching,
+   dataUpdatedAt: serverDataUpdatedAt,
+   refetch: serverRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<JobResource>('jobs', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+
+ // Fallback: direct K8s / non-backend mode
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<JobResource>('jobs', undefined, {
+   limit: 500,
+   enabled: !isBackendAvailable,
+ });
+
+ const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
+ const isError = isBackendAvailable ? serverIsError : fallbackIsError;
+ const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const rawItems: JobResource[] = useMemo(() => {
+   if (isBackendAvailable) return isConnected ? serverItems : [];
+   return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
+ }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('jobs');
  const patchResource = usePatchK8sResource('jobs');
  const createResource = useCreateK8sResource('jobs');
 
- // eslint-disable-next-line react-hooks/exhaustive-deps
- const items: Job[] = isConnected && data ? (data.items ?? []).map(transformResource) : [];
+ const items: Job[] = useMemo(() => rawItems.map(transformResource), [rawItems]);
 
  const stats = useMemo(() => {
  const succeeded = items.filter((i) => i.status === 'Complete').length;
- const total = items.length;
+ const total = isBackendAvailable ? serverTotal : items.length;
  const completionRatePct = total > 0 ? Math.round((succeeded / total) * 100) : 0;
  return {
  total,
@@ -208,16 +250,20 @@ export default function Jobs() {
  failed: items.filter((i) => i.status === 'Failed').length,
  completionRatePct,
  };
- }, [items]);
+ }, [items, isBackendAvailable, serverTotal]);
  const namespaces = useMemo(() => Array.from(new Set(items.map(i => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter.
+ return items;
+ }
  return items.filter((item) => {
  const matchesSearch = item.name.toLowerCase().includes(searchQuery.toLowerCase()) || item.namespace.toLowerCase().includes(searchQuery.toLowerCase());
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [items, searchQuery, selectedNamespaces]);
+ }, [isBackendAvailable, items, searchQuery, selectedNamespaces]);
 
  const jobsTableConfig = useMemo(() => {
  const parseDurationSec = (d: string): number => {
@@ -270,17 +316,24 @@ export default function Jobs() {
  hasActiveFilters,
  } = useTableFiltersAndSort(itemsAfterSearchAndNs, jobsTableConfig);
 
+ // Push the user's column-header sort down to the server so pagination stays correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
  const columnVisibility = useColumnVisibility({
  tableId: 'jobs',
  columns: JOBS_COLUMNS_FOR_VISIBILITY,
  alwaysVisible: ['name'],
  });
 
- const totalFiltered = filteredItems.length;
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredItems.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredItems IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const metricsEntries = useMemo(
  () => itemsOnPage.map((i) => ({ namespace: i.namespace, name: i.name })),
@@ -291,8 +344,7 @@ export default function Jobs() {
  // Calculate resource max values from job pod template container limits/requests
  const jobResourceMaxMap = useMemo(() => {
  const m: Record<string, { cpuMax?: number; memoryMax?: number }> = {};
- if (data?.items) {
- data.items.forEach((jobResource) => {
+ rawItems.forEach((jobResource) => {
  const key = `${jobResource.metadata?.namespace}/${jobResource.metadata?.name}`;
  const containers = jobResource.spec?.template?.spec?.containers || [];
  const cpuMax = calculatePodResourceMax(containers, 'cpu');
@@ -301,9 +353,8 @@ export default function Jobs() {
  m[key] = { cpuMax, memoryMax };
  }
  });
- }
  return m;
- }, [data?.items]);
+ }, [rawItems]);
 
  const groupedOnPage = useMemo(() => {
  if (listView !== 'byNamespace' || itemsOnPage.length === 0) return [];
@@ -319,15 +370,20 @@ export default function Jobs() {
  }, [listView, itemsOnPage]);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = {
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No jobs' : undefined),
+ }
+ : {
  rangeLabel: totalFiltered > 0
  ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}`
  : 'No jobs',
@@ -444,11 +500,11 @@ spec:
  const map = new Map<string, Record<string, string>>();
  for (const key of selectedItems) {
  const [ns, n] = key.split('/');
- const raw = (data?.items ?? []).find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
+ const raw = rawItems.find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
  if (raw) map.set(key, raw.metadata?.labels ?? {});
  }
  return map;
- }, [selectedItems, data?.items]);
+ }, [selectedItems, rawItems]);
 
  const isAllSelected = multiSelect.isAllSelected(allItemKeys);
  const isSomeSelected = multiSelect.isSomeSelected(allItemKeys);

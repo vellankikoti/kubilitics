@@ -644,3 +644,88 @@ at the next upstream release of the relevant tool.
   (`internal/service/cluster_service.go`'s own `GetClusterSummary`) is a
   completely separate implementation from `buildClusterSummary` — this
   change has zero blast radius into Fleet.
+
+- **Core-layer robustness pass at scale — 50/5k/10k pods (2026-12-05).**
+  User explicitly asked to deprioritize blast-radius/intelligence work and
+  instead harden the core layer (cluster connect, resource browsing,
+  workload actions) for enterprise-scale clusters before any further
+  analysis-feature work. Three parallel audits (backend list/watch path,
+  frontend resource pages, cluster connection/discovery) found and this
+  pass fixed:
+  - **P0 — 10 resource-list pages (Deployments/Services/StatefulSets/
+    DaemonSets/Jobs/CronJobs/Ingresses/ConfigMaps/Secrets/
+    PersistentVolumeClaims) fetched up to 5,000 full objects per request
+    and rendered every row unvirtualized.** At enterprise scale this is
+    the literal "browser tab hangs" failure mode. Pods.tsx/ReplicaSets.tsx
+    already had the right pattern — `useServerPaginatedResourceList`
+    (server-side limit+offset+search+sort, page size capped at 100).
+    Ported all 10 pages to it. ConfigMaps/Secrets/PVCs' stats cards
+    (large/binary/immutable/in-use counts) still need a cluster-wide view
+    a backend aggregate doesn't yet provide, so those three keep their
+    full-list fetch for stats only — same cost as before, not worse, and
+    called out here as a follow-up needing a backend aggregate endpoint
+    rather than silently left as-is.
+    `Nodes.tsx` still does one unbounded full-pod fetch to compute
+    per-node pod counts — this needs a backend aggregate (node→pod-count)
+    to fix properly; no frontend-only fix exists since it genuinely needs
+    every pod's `nodeName`. Flagged, not fixed — needs its own backend
+    task.
+  - **P1 — WebSocket broadcaster had no debounce/coalescing**
+    (`internal/api/websocket/handler.go`'s `SetupInformerHandlers`): every
+    informer event for 26 kinds broadcast immediately into a
+    256-slot-bounded channel that drops/disconnects clients on overflow —
+    exactly what a rolling deploy's event burst on a large cluster would
+    trigger, at the worst possible moment. Added
+    `resourceEventDebouncer` (50ms window, test-overridable via
+    `wsResourceEventDebounceWindow`), coalescing repeated events on the
+    same object into one broadcast per window. Does not reduce
+    distinct-object burst volume by design — only redundant repeat
+    traffic from flapping/thrashing objects, which is the actual overflow
+    trigger. Regression tests: `debounce_test.go`.
+  - **P1 — "not actually exotic" sort keys were still O(cluster-size) per
+    request regardless of page size** (`internal/k8s/informer.go`'s
+    `ListFromCacheWithPagination`): the existing fast-path pagination only
+    covered name/namespace/creationTimestamp. `status.phase`, `restarts`,
+    `spec.nodeName`, `status.podIP`, `spec.replicas`, `status.replicas`,
+    `status.readyReplicas` — the most-clicked Pods/Deployments columns in
+    practice — still did `ToUnstructured` reflection + a full sort over
+    every cached object every request. Extended the fast path with typed
+    field access for all of these. Regression tests:
+    `informer_pagination_fastpath_extended_test.go`.
+  - **P1 — mid-session watch-drop was invisible, not just unverified.**
+    Investigated: client-go's reflector does relist/resume automatically
+    on a watch error (cache correctness was never at risk), but
+    `HasSynced()`/`SyncProgress()` only ever go false→true and stay true
+    forever by client-go's own contract — so a cluster silently
+    relisting after a connection blip looked identical to one that had
+    been rock-solid the whole time, with zero signal either way. Added
+    `SetWatchErrorHandler` wiring (installed before any factory starts,
+    as client-go requires) that logs clearly and records a per-kind
+    timestamp; `InformerManager.IsResyncing()` reports true for ~30s
+    after a watch error (test-overridable), self-clearing without needing
+    a success callback — the same "sticky signal that doesn't get
+    silently overwritten" principle as `ClusterGraphEngine.syncWarning`
+    (Phase 0 P1 follow-up #3, above), applied to `InformerManager`.
+    Wired into `ClusterSummary.InformerResyncing` (new additive,
+    `omitempty` JSON field) — backend-only for now; a frontend
+    "resyncing" badge is a follow-up, not part of this fix.
+    Regression tests: `informer_watch_error_test.go`.
+  - **P2 — log `tail` had no upper bound** (`internal/api/rest/logs.go`):
+    `tail=99999999` would stream unbounded. Added `clampTailLines`,
+    capped at 10,000, clamps rather than errors. Regression test:
+    `logs_tail_cap_test.go`.
+  **Confirmed already solid, no action needed:** multi-cluster informer
+  startup is properly isolated (per-cluster `singleflight.Group` + mutex,
+  confirmed no global lock spans client resolution or informer start —
+  several large clusters added simultaneously sync independently); the
+  existing `ENTERPRISE-SCALE-RELIABILITY-REPORT.md` campaign's bounded
+  fan-out, lazy informer lifecycle, and name/namespace/creationTimestamp
+  fast-path pagination all still hold up on direct re-read.
+  **Still open, correctly deferred (needs its own task):** Topology's
+  namespace-drill-down worst case at 5-10k pods remains untested against
+  a real large cluster (`ENTERPRISE-SCALE-RELIABILITY-REPORT.md` §20
+  item 1) — full build/vet/`-race` test suite clean across all backend
+  packages; frontend `tsc -p tsconfig.app.json` shows zero new errors
+  (confirmed by diffing error output against the pre-change baseline) and
+  the full `vitest run src/pages` suite (70 passed, 1 skipped) is
+  unaffected.

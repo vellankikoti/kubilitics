@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { PageLayout } from '@/components/layout/PageLayout';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import {
  Search,
  RefreshCw,
@@ -44,10 +45,10 @@ import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, StatusPill, type StatusPillVariant, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, TableErrorState, ListPageLoadingShell, NamespaceBadge, ResourceListTableToolbar, NamespaceFilter } from '@/components/list';
 import { StorageIcon } from '@/components/icons/KubernetesIcons';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
-import { usePaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
@@ -153,7 +154,55 @@ function mapPVC(pvc: K8sPVC): PVC {
 export default function PersistentVolumeClaims() {
  const navigate = useNavigate();
  const { isConnected } = useConnectionStatus();
- const { data, isLoading, isError, refetch, pagination: hookPagination } = usePaginatedResourceList<K8sPVC>('persistentvolumeclaims');
+ const [searchQuery, setSearchQuery] = useState('');
+ const debouncedSearch = useDebouncedValue(searchQuery, 250);
+ // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
+ // multi-select, URL-persisted so it survives navigating away and back.
+ const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
+ const [pageSize, setPageSize] = useState(10);
+ const [pageIndex, setPageIndex] = useState(0);
+
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
+ // Kept bounded at the hook's existing FULL_LIST_LIMIT — feeds the stats
+ // cards below, which need a cluster-wide view, not just the current page.
+ // The P0 risk this fix addresses is the ROW-RENDERING path below, which
+ // now uses real server-side pagination instead of rendering from this
+ // full list.
+ const { data, isLoading: statsIsLoading, isError: statsIsError, refetch: statsRefetch } = usePaginatedResourceList<K8sPVC>('persistentvolumeclaims');
+
+ // Server-side pagination path for the rendered rows — bounded regardless
+ // of cluster size. Stats above intentionally still use the full list.
+ const {
+   data: serverItems,
+   isLoading: rowsServerIsLoading,
+   isError: rowsServerIsError,
+   isFetching: rowsServerIsFetching,
+   dataUpdatedAt: rowsServerDataUpdatedAt,
+   refetch: rowsServerRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<K8sPVC>('persistentvolumeclaims', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+ const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
+ const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
+ const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
+ const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const rowItems: K8sPVC[] = useMemo(() => {
+   return isBackendAvailable && isConnected ? serverItems : [];
+ }, [isBackendAvailable, serverItems, isConnected]);
+
  const deleteResource = useDeleteK8sResource('persistentvolumeclaims');
  const patchPVCResource = usePatchK8sResource('persistentvolumeclaims');
  const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; item: PVC | null; bulk?: boolean }>({ open: false, item: null });
@@ -161,15 +210,9 @@ export default function PersistentVolumeClaims() {
  const selectedItems = multiSelect.selectedIds;
  const setSelectedItems = (s: Set<string>) => { if (s.size === 0) multiSelect.clearSelection(); else multiSelect.selectAll(Array.from(s)); };
  const [showCreateWizard, setShowCreateWizard] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
- // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
- // multi-select, URL-persisted so it survives navigating away and back.
- const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
  const [listView, setListView] = useState<ListView>('flat');
  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
  const [showTableFilters, setShowTableFilters] = useState(false);
- const [pageSize, setPageSize] = useState(10);
- const [pageIndex, setPageIndex] = useState(0);
 
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sPVC[], [data?.allItems]);
  const items: PVC[] = useMemo(() => (isConnected ? allItems.map(mapPVC) : []), [isConnected, allItems]);
@@ -188,6 +231,10 @@ export default function PersistentVolumeClaims() {
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter.
+ return rowItems.map(mapPVC);
+ }
  return items.filter((item) => {
  const matchesSearch =
  item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -195,7 +242,7 @@ export default function PersistentVolumeClaims() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [items, searchQuery, selectedNamespaces]);
+ }, [isBackendAvailable, rowItems, items, searchQuery, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<PVC>[] = useMemo(
  () => [
@@ -234,11 +281,18 @@ export default function PersistentVolumeClaims() {
  } = useTableFiltersAndSort(itemsAfterSearchAndNs, { columns: tableConfig, defaultSortKey: 'name', defaultSortOrder: 'asc' });
  const columnVisibility = useColumnVisibility({ tableId: 'persistentvolumeclaims', columns: PVC_COLUMNS_FOR_VISIBILITY, alwaysVisible: ['name'] });
 
- const totalFiltered = filteredItems.length;
+ // Push the user's column-header sort down to the server so pagination stays correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredItems.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredItems IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const backendBaseUrl = getEffectiveBackendBaseUrl(useBackendConfigStore((s) => s.backendBaseUrl));
  const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
@@ -274,15 +328,22 @@ export default function PersistentVolumeClaims() {
  }, [consumersQueries, itemsOnPage]);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = {
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No PVCs' : undefined),
+ dataUpdatedAt,
+ isFetching,
+ }
+ : {
  rangeLabel: totalFiltered > 0 ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}` : 'No PVCs',
  hasPrev: safePageIndex > 0,
  hasNext: start + pageSize < totalFiltered,
@@ -291,8 +352,8 @@ export default function PersistentVolumeClaims() {
  currentPage: safePageIndex + 1,
  totalPages: Math.max(1, totalPages),
  onPageChange: (p: number) => setPageIndex(Math.max(0, Math.min(p - 1, totalPages - 1))),
- dataUpdatedAt: hookPagination?.dataUpdatedAt,
- isFetching: hookPagination?.isFetching,
+ dataUpdatedAt,
+ isFetching,
  };
 
  const groupedOnPage = useMemo(() => {
@@ -496,7 +557,7 @@ export default function PersistentVolumeClaims() {
  resourceCount={filteredItems.length}
  subtitle={namespaceCount > 0 ? `across ${namespaceCount} namespaces` : undefined}
  demoMode={!isConnected}
- dataUpdatedAt={hookPagination?.dataUpdatedAt}
+ dataUpdatedAt={dataUpdatedAt}
  isLoading={isLoading}
  onRefresh={() => refetch()}
  createLabel="Create"
