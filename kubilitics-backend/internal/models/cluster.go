@@ -76,6 +76,31 @@ type ClusterSummary struct {
 	MutatingWebhookConfigCount    int `json:"mutatingwebhookconfiguration_count"`
 	ValidatingWebhookConfigCount  int `json:"validatingwebhookconfiguration_count"`
 
+	// InformerCachesSynced/InformerCachesTotal: how many of this cluster's
+	// resource-kind caches have finished their initial sync right now, out
+	// of how many are registered (InformerManager.SyncProgress) — e.g. 18
+	// of 26 partway through a brand-new, high-latency connection's warm-up.
+	// Lets the UI show real progress instead of an undifferentiated
+	// "Connecting…" spinner that looks identical whether the connection is
+	// slow-but-working or genuinely stuck (docs/ai/KNOWN-ISSUES.md's
+	// slow-connect entry). Both 0 when no informer manager exists yet for
+	// this cluster (e.g. tests, or a cluster this process didn't start the
+	// cache for) — omit the UI element rather than show "0/0".
+	InformerCachesSynced int `json:"informer_caches_synced,omitempty"`
+	InformerCachesTotal  int `json:"informer_caches_total,omitempty"`
+
+	// InformerResyncing is true when at least one of this cluster's cached
+	// resource kinds has had a watch-drop (connection blip, API server
+	// restart) within the last ~30s and is plausibly mid-relist right now
+	// (InformerManager.IsResyncing). HasSynced()/SyncProgress() cannot show
+	// this — client-go's informers only ever flip sync-state false→true and
+	// stay true forever once synced, even across a later watch drop — so
+	// without this field, a cluster silently relisting after a connection
+	// blip looks identical to one that's been rock-solid the whole time.
+	// Omitted (false, default zero value) is the common case; frontend
+	// wiring for a "resyncing" badge is a follow-up, not part of this field.
+	InformerResyncing bool `json:"informer_resyncing,omitempty"`
+
 	// Reachable is true when the live cluster fetch succeeded. False when the
 	// apiserver is down, kubeconfig rotated, or the network is unreachable —
 	// counts may still be non-zero if they come from the last-known-good cache

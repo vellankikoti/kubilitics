@@ -11,6 +11,7 @@ import (
 // human-readable RiskIndicators ordered by descending severity.
 func detectRisks(
 	nodeKey string,
+	kind string,
 	replicas int,
 	fanIn int,
 	hasHPA bool,
@@ -19,11 +20,18 @@ func detectRisks(
 	ingressHosts []string,
 	isDataStore bool,
 	crossNsCount int,
+	maxReplicas int32,
 ) []models.RiskIndicator {
 	var risks []models.RiskIndicator
 
-	// SPOF: single replica with dependents
-	if replicas == 1 && fanIn > 0 {
+	// SPOF: matches the canonical isSPOFFromSignals capacity rule (see
+	// spof.go — "would losing one unit of capacity cascade," the same
+	// threshold cascade.go uses, excludes HPA-backed-with-headroom and
+	// DaemonSet nodes). This is the capacity-only half of the canonical
+	// IsSPOF method's definition; this function has no graph-topology
+	// access to also check the articulation-point half, which is a
+	// deliberate scope boundary — see docs/ai/KNOWN-ISSUES.md.
+	if isSPOFFromSignals(kind, replicas, hasHPA, maxReplicas, fanIn) {
 		risks = append(risks, models.RiskIndicator{
 			Severity: "critical",
 			Title:    "Single Point of Failure",

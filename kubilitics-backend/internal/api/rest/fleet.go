@@ -125,6 +125,18 @@ func (h *Handler) GetFleetOverview(w http.ResponseWriter, r *http.Request) {
 		respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), requestID)
 		return
 	}
+	// Apply the same per-user cluster visibility rule ListClusters uses
+	// (BE-AUTHZ-001) — this handler used to skip it entirely, so in
+	// auth-enabled mode Fleet could show a non-admin user clusters the
+	// sidebar/header list correctly hid, a real scope mismatch between the
+	// two surfaces, not just a staleness/caching gap.
+	clusters, err = h.filterClustersByUserPermission(ctx, clusters)
+	if err != nil {
+		requestID := logger.FromContext(ctx)
+		respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError,
+			"failed to query cluster permissions", requestID)
+		return
+	}
 
 	var (
 		mu     sync.Mutex
@@ -287,6 +299,13 @@ func (h *Handler) GetFleetSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		requestID := logger.FromContext(ctx)
 		respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), requestID)
+		return
+	}
+	clusters, err = h.filterClustersByUserPermission(ctx, clusters)
+	if err != nil {
+		requestID := logger.FromContext(ctx)
+		respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError,
+			"failed to query cluster permissions", requestID)
 		return
 	}
 

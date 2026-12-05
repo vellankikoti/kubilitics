@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kubilitics/kubilitics-backend/internal/graph"
+	"github.com/kubilitics/kubilitics-backend/internal/intelligence/health"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
 )
 
@@ -40,14 +41,22 @@ func (g *Generator) GenerateReport(input ReportInput) (*ResilienceReport, error)
 	// Build SPOF inventory: filter to SPOFs only, top 20
 	spofSection := g.buildSPOFSection(summary)
 
-	// Build risk ranking: aggregate by namespace, top 10
-	riskSection := g.buildRiskSection(snap, summary)
+	// Canonical health report — computed once, shared by the risk
+	// section and the executive summary (previously computed twice:
+	// once here implicitly via a separate ad hoc formula, once again
+	// inside buildExecutiveSummary).
+	healthReport := health.ComputeHealthReport(input.ClusterID, health.NewSnapshotAdapter(snap))
+
+	// Build risk ranking: delegates to the canonical health.ComputeRiskRanking
+	// (same source of truth as the dedicated /risk-ranking endpoint) instead
+	// of a second, independently-invented formula that could disagree with it.
+	riskSection := g.buildRiskSection(input.ClusterID, snap, healthReport)
 
 	// Build blast radius map: top 10 highest blast radius
 	blastSection := g.buildBlastSection(summary)
 
 	// Build executive summary
-	execSummary := g.buildExecutiveSummary(snap, spofSection, riskSection)
+	execSummary := g.buildExecutiveSummary(healthReport, snap, spofSection, riskSection)
 
 	// Build drift section (from snapshot metadata only — no historical diffing)
 	driftSection := g.buildDriftSection(snap)
@@ -108,56 +117,25 @@ func (g *Generator) buildSPOFSection(summary []models.BlastRadiusSummaryEntry) S
 	return SPOFSection{Items: items}
 }
 
-// buildRiskSection aggregates risk scores by namespace.
-func (g *Generator) buildRiskSection(snap *graph.GraphSnapshot, summary []models.BlastRadiusSummaryEntry) RiskSection {
-	type nsAgg struct {
-		totalScore float64
-		count      int
-		spofCount  int
-	}
-	nsMap := make(map[string]*nsAgg)
+// buildRiskSection maps the canonical health.ComputeRiskRanking output
+// (the same source of truth behind the dedicated /risk-ranking endpoint)
+// into the report's RiskSection shape, instead of computing its own
+// divergent formula — the two surfaces must not disagree for the same
+// cluster.
+func (g *Generator) buildRiskSection(clusterID string, snap *graph.GraphSnapshot, report *health.HealthReport) RiskSection {
+	ranking := health.ComputeRiskRanking(clusterID, health.NewSnapshotAdapter(snap), report)
 
-	for _, entry := range summary {
-		ns := entry.Resource.Namespace
-		if ns == "" {
-			ns = "(cluster-scoped)"
-		}
-		agg, ok := nsMap[ns]
-		if !ok {
-			agg = &nsAgg{}
-			nsMap[ns] = agg
-		}
-		agg.totalScore += entry.CriticalityScore
-		agg.count++
-		if entry.IsSPOF {
-			agg.spofCount++
-		}
-	}
-
-	var entries []RiskEntry
-	for ns, agg := range nsMap {
-		avgScore := agg.totalScore / float64(agg.count)
-		// Weight by SPOF count: more SPOFs = higher risk
-		riskScore := avgScore + float64(agg.spofCount)*5.0
-		if riskScore > 100 {
-			riskScore = 100
-		}
+	entries := make([]RiskEntry, 0, len(ranking.Namespaces))
+	for _, ns := range ranking.Namespaces {
 		entries = append(entries, RiskEntry{
-			Namespace: ns,
-			RiskScore: riskScore,
-			Level:     riskLevel(riskScore),
-			SPOFCount: agg.spofCount,
+			Namespace: ns.Namespace,
+			RiskScore: ns.RiskScore,
+			Level:     ns.Level,
+			SPOFCount: ns.SPOFCount,
 		})
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].RiskScore > entries[j].RiskScore
-	})
 	if len(entries) > 10 {
 		entries = entries[:10]
-	}
-	if entries == nil {
-		entries = []RiskEntry{}
 	}
 	return RiskSection{Namespaces: entries}
 }
@@ -186,7 +164,7 @@ func (g *Generator) buildBlastSection(summary []models.BlastRadiusSummaryEntry) 
 }
 
 // buildExecutiveSummary creates the high-level overview.
-func (g *Generator) buildExecutiveSummary(snap *graph.GraphSnapshot, spofs SPOFSection, risks RiskSection) ExecutiveSummary {
+func (g *Generator) buildExecutiveSummary(report *health.HealthReport, snap *graph.GraphSnapshot, spofs SPOFSection, risks RiskSection) ExecutiveSummary {
 	totalSPOFs := len(spofs.Items)
 	criticalSPOFs := 0
 	for _, s := range spofs.Items {
@@ -202,15 +180,6 @@ func (g *Generator) buildExecutiveSummary(snap *graph.GraphSnapshot, spofs SPOFS
 		}
 	}
 
-	// Health score: start at 100 and deduct for issues
-	healthScore := 100.0
-	healthScore -= float64(totalSPOFs) * 3.0
-	healthScore -= float64(criticalSPOFs) * 5.0
-	healthScore -= float64(namespacesAtRisk) * 4.0
-	if healthScore < 0 {
-		healthScore = 0
-	}
-
 	topRisk := "No critical risks detected"
 	if criticalSPOFs > 0 {
 		topRisk = fmt.Sprintf("%d critical single points of failure detected", criticalSPOFs)
@@ -219,8 +188,8 @@ func (g *Generator) buildExecutiveSummary(snap *graph.GraphSnapshot, spofs SPOFS
 	}
 
 	return ExecutiveSummary{
-		HealthScore:      healthScore,
-		HealthLevel:      healthLevel(healthScore),
+		HealthScore:      report.Score,
+		HealthLevel:      report.Level,
 		TotalWorkloads:   snap.TotalWorkloads,
 		TotalSPOFs:       totalSPOFs,
 		CriticalSPOFs:    criticalSPOFs,
@@ -317,32 +286,3 @@ func (g *Generator) generateRecommendations(
 	return recs
 }
 
-// riskLevel maps a risk score to a human-readable level.
-func riskLevel(score float64) string {
-	switch {
-	case score >= 75:
-		return "critical"
-	case score >= 50:
-		return "high"
-	case score >= 25:
-		return "medium"
-	default:
-		return "low"
-	}
-}
-
-// healthLevel maps a health score to a human-readable level.
-func healthLevel(score float64) string {
-	switch {
-	case score >= 90:
-		return "excellent"
-	case score >= 80:
-		return "good"
-	case score >= 70:
-		return "fair"
-	case score >= 60:
-		return "poor"
-	default:
-		return "critical"
-	}
-}

@@ -793,23 +793,7 @@ func main() {
 	// not reachable. Client.HealthStatus()/LastCheckedAt() are the same
 	// per-client health tracking TestConnection/GetClusterInfo already update
 	// on every call — reused, not reimplemented.
-	discoveryMgr.SetReachabilityChecker(func(sessionID string) discovery.ReachabilityStatus {
-		client, err := clusterService.GetClient(sessionID)
-		if err != nil {
-			return discovery.ReachabilityStatus{Reachable: false}
-		}
-		isHealthy, lastSuccess, lastErr, _ := client.HealthStatus()
-		lastErrStr := ""
-		if lastErr != nil {
-			lastErrStr = lastErr.Error()
-		}
-		return discovery.ReachabilityStatus{
-			Reachable:     isHealthy,
-			LastCheckedAt: client.LastCheckedAt(),
-			LastSuccessAt: lastSuccess,
-			LastError:     lastErrStr,
-		}
-	})
+	discoveryMgr.SetReachabilityChecker(newReachabilityChecker(clusterService))
 
 	if refreshErr := refreshDiscoveryBounded(discoveryMgr); refreshErr != nil {
 		log.Warn("initial discovery refresh failed; /api/v1/presence will start empty", "error", refreshErr.Error())

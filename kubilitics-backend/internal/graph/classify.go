@@ -88,10 +88,16 @@ func computeLostPods(snap *GraphSnapshot, target models.ResourceRef, failureMode
 		}
 
 	case FailureModeWorkloadDeletion:
-		// All pods owned by the target workload
+		// All pods owned by the target workload. snap.PodOwners is keyed
+		// by "namespace/name" (no Kind prefix) — every other branch here
+		// stores refKey ("Kind/Namespace/Name") format into `lost`, which
+		// downstream consumers (service/consumer impact classification)
+		// expect, so this converts rather than storing PodOwners' raw key
+		// format directly — a real, pre-existing mismatch, not something
+		// introduced by this fix.
 		for podKey, ownerKey := range snap.PodOwners {
 			if ownerKey == targetKey {
-				lost[podKey] = true
+				lost["Pod/"+podKey] = true
 			}
 		}
 

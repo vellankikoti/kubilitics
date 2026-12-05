@@ -248,7 +248,6 @@ func inferSelectorDeps(
 	}
 }
 
-
 // inferIngressDeps links Ingress rules to backend Services.
 func inferIngressDeps(
 	nodes map[string]models.ResourceRef,
@@ -284,6 +283,258 @@ func inferIngressDeps(
 	}
 }
 
+// inferConfigDeps links Pods to the ConfigMaps/Secrets they actually
+// reference (volumes, projected volumes, env, envFrom, imagePullSecrets),
+// and Pods to the PVCs they mount. Edges are only emitted when the target
+// genuinely exists in the collected resources — a reference to a missing
+// ConfigMap/Secret/PVC creates no phantom node, per the Intelligence
+// Phase 2 design (see docs/ai/KNOWN-ISSUES.md). This mirrors the
+// already-correct field-level logic in
+// internal/topology/v2/relationships/{volume_mount,projected_volume,
+// env_ref}.go — written for a different consumer (incompatible node/edge
+// types), so the Pod-spec parsing is intentionally duplicated here rather
+// than imported, not reinvented from scratch.
+func inferConfigDeps(
+	nodes map[string]models.ResourceRef,
+	forward map[string]map[string]bool,
+	reverse map[string]map[string]bool,
+	edges *[]models.BlastDependencyEdge,
+	pods []corev1.Pod,
+	configMaps []corev1.ConfigMap,
+	secrets []corev1.Secret,
+	pvcs []corev1.PersistentVolumeClaim,
+) {
+	type nsName struct{ namespace, name string }
+	cmExists := make(map[nsName]bool, len(configMaps))
+	for _, cm := range configMaps {
+		cmExists[nsName{cm.Namespace, cm.Name}] = true
+	}
+	secretExists := make(map[nsName]bool, len(secrets))
+	for _, s := range secrets {
+		secretExists[nsName{s.Namespace, s.Name}] = true
+	}
+	pvcExists := make(map[nsName]bool, len(pvcs))
+	for _, p := range pvcs {
+		pvcExists[nsName{p.Namespace, p.Name}] = true
+	}
+
+	for i := range pods {
+		pod := &pods[i]
+		podRef := models.ResourceRef{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
+
+		addConfigMap := func(name, detail string) {
+			if name == "" || !cmExists[nsName{pod.Namespace, name}] {
+				return
+			}
+			tgt := models.ResourceRef{Kind: "ConfigMap", Namespace: pod.Namespace, Name: name}
+			addEdge(nodes, forward, reverse, edges, podRef, tgt, "mounts", detail)
+		}
+		addSecret := func(name, edgeType, detail string) {
+			if name == "" || !secretExists[nsName{pod.Namespace, name}] {
+				return
+			}
+			tgt := models.ResourceRef{Kind: "Secret", Namespace: pod.Namespace, Name: name}
+			addEdge(nodes, forward, reverse, edges, podRef, tgt, edgeType, detail)
+		}
+		addPVC := func(name string) {
+			if name == "" || !pvcExists[nsName{pod.Namespace, name}] {
+				return
+			}
+			tgt := models.ResourceRef{Kind: "PersistentVolumeClaim", Namespace: pod.Namespace, Name: name}
+			addEdge(nodes, forward, reverse, edges, podRef, tgt, "mounts",
+				fmt.Sprintf("Pod/%s mounts PVC/%s", pod.Name, name))
+		}
+
+		// spec.volumes[] — ConfigMap, Secret, PVC, and projected sources.
+		for _, vol := range pod.Spec.Volumes {
+			if vol.ConfigMap != nil {
+				addConfigMap(vol.ConfigMap.Name, fmt.Sprintf("Pod/%s volume mounts ConfigMap/%s", pod.Name, vol.ConfigMap.Name))
+			}
+			if vol.Secret != nil {
+				addSecret(vol.Secret.SecretName, "mounts", fmt.Sprintf("Pod/%s volume mounts Secret/%s", pod.Name, vol.Secret.SecretName))
+			}
+			if vol.PersistentVolumeClaim != nil {
+				addPVC(vol.PersistentVolumeClaim.ClaimName)
+			}
+			if vol.Projected != nil {
+				for _, src := range vol.Projected.Sources {
+					if src.ConfigMap != nil {
+						addConfigMap(src.ConfigMap.Name, fmt.Sprintf("Pod/%s projected volume mounts ConfigMap/%s", pod.Name, src.ConfigMap.Name))
+					}
+					if src.Secret != nil {
+						addSecret(src.Secret.Name, "mounts", fmt.Sprintf("Pod/%s projected volume mounts Secret/%s", pod.Name, src.Secret.Name))
+					}
+				}
+			}
+		}
+
+		// Container/init-container env and envFrom references.
+		allContainers := make([]corev1.Container, 0, len(pod.Spec.Containers)+len(pod.Spec.InitContainers))
+		allContainers = append(allContainers, pod.Spec.Containers...)
+		allContainers = append(allContainers, pod.Spec.InitContainers...)
+		for c := range allContainers {
+			for _, e := range allContainers[c].EnvFrom {
+				if e.ConfigMapRef != nil {
+					addConfigMap(e.ConfigMapRef.Name, fmt.Sprintf("Pod/%s envFrom ConfigMap/%s", pod.Name, e.ConfigMapRef.Name))
+				}
+				if e.SecretRef != nil {
+					addSecret(e.SecretRef.Name, "env-ref", fmt.Sprintf("Pod/%s envFrom Secret/%s", pod.Name, e.SecretRef.Name))
+				}
+			}
+			for _, env := range allContainers[c].Env {
+				if env.ValueFrom == nil {
+					continue
+				}
+				if env.ValueFrom.ConfigMapKeyRef != nil {
+					addConfigMap(env.ValueFrom.ConfigMapKeyRef.Name, fmt.Sprintf("Pod/%s env:%s references ConfigMap/%s", pod.Name, env.Name, env.ValueFrom.ConfigMapKeyRef.Name))
+				}
+				if env.ValueFrom.SecretKeyRef != nil {
+					addSecret(env.ValueFrom.SecretKeyRef.Name, "env-ref", fmt.Sprintf("Pod/%s env:%s references Secret/%s", pod.Name, env.Name, env.ValueFrom.SecretKeyRef.Name))
+				}
+			}
+		}
+
+		// imagePullSecrets — a distinct reason from runtime env/volume
+		// references: this affects image retrieval/rescheduling, not a
+		// running container's immediate behavior.
+		for _, ips := range pod.Spec.ImagePullSecrets {
+			addSecret(ips.Name, "image-pull-secret", fmt.Sprintf("Pod/%s imagePullSecrets Secret/%s", pod.Name, ips.Name))
+		}
+	}
+}
+
+// inferStorageDeps links PVCs to their bound PVs and both PVCs and PVs to
+// their declared StorageClass. A Pending PVC with no bound PV gets no
+// PVC->PV edge (not a phantom one); a PV with no StorageClassName gets no
+// PV->StorageClass edge. Mirrors
+// internal/topology/v2/relationships/storage.go's StorageMatcher.
+func inferStorageDeps(
+	nodes map[string]models.ResourceRef,
+	forward map[string]map[string]bool,
+	reverse map[string]map[string]bool,
+	edges *[]models.BlastDependencyEdge,
+	pvcs []corev1.PersistentVolumeClaim,
+	pvs []corev1.PersistentVolume,
+) {
+	pvByName := make(map[string]*corev1.PersistentVolume, len(pvs))
+	for i := range pvs {
+		pvByName[pvs[i].Name] = &pvs[i]
+	}
+
+	for i := range pvcs {
+		pvc := &pvcs[i]
+		pvcRef := models.ResourceRef{Kind: "PersistentVolumeClaim", Namespace: pvc.Namespace, Name: pvc.Name}
+
+		// PVC -> PV: primary resolution via the PVC's own VolumeName (set
+		// once bound); fallback scan via the PV's ClaimRef in case only
+		// one side has been populated.
+		boundPVName := pvc.Spec.VolumeName
+		if boundPVName == "" {
+			for j := range pvs {
+				if pvs[j].Spec.ClaimRef != nil && pvs[j].Spec.ClaimRef.Namespace == pvc.Namespace && pvs[j].Spec.ClaimRef.Name == pvc.Name {
+					boundPVName = pvs[j].Name
+					break
+				}
+			}
+		}
+		if boundPVName != "" && pvByName[boundPVName] != nil {
+			pvRef := models.ResourceRef{Kind: "PersistentVolume", Namespace: "", Name: boundPVName}
+			addEdge(nodes, forward, reverse, edges, pvcRef, pvRef, "binds",
+				fmt.Sprintf("PVC/%s binds to PV/%s", pvc.Name, boundPVName))
+		}
+
+		if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+			scRef := models.ResourceRef{Kind: "StorageClass", Namespace: "", Name: *pvc.Spec.StorageClassName}
+			addEdge(nodes, forward, reverse, edges, pvcRef, scRef, "storage-class",
+				fmt.Sprintf("PVC/%s uses StorageClass/%s", pvc.Name, *pvc.Spec.StorageClassName))
+		}
+	}
+
+	for i := range pvs {
+		pv := &pvs[i]
+		if pv.Spec.StorageClassName == "" {
+			continue
+		}
+		pvRef := models.ResourceRef{Kind: "PersistentVolume", Namespace: "", Name: pv.Name}
+		scRef := models.ResourceRef{Kind: "StorageClass", Namespace: "", Name: pv.Spec.StorageClassName}
+		addEdge(nodes, forward, reverse, edges, pvRef, scRef, "storage-class",
+			fmt.Sprintf("PV/%s uses StorageClass/%s", pv.Name, pv.Spec.StorageClassName))
+	}
+}
+
+// inferNetworkPolicyDeps links each NetworkPolicy to the Pods its
+// spec.podSelector applies to — selection only, same K8s semantics
+// Service/PDB selectors already use (an empty-but-non-nil selector
+// matches every Pod in the namespace). This intentionally does NOT model
+// ingress[].from/egress[].to peer rules (effective traffic analysis) —
+// see docs/ai/KNOWN-ISSUES.md for why that's a separate, larger scope.
+// Mirrors the podSelector half of
+// internal/topology/v2/relationships/selector.go's SelectorMatcher.
+func inferNetworkPolicyDeps(
+	nodes map[string]models.ResourceRef,
+	forward map[string]map[string]bool,
+	reverse map[string]map[string]bool,
+	edges *[]models.BlastDependencyEdge,
+	networkPolicies []networkingv1.NetworkPolicy,
+	pods []corev1.Pod,
+) {
+	for i := range networkPolicies {
+		np := &networkPolicies[i]
+		sel, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
+		if err != nil {
+			continue
+		}
+		npRef := models.ResourceRef{Kind: "NetworkPolicy", Namespace: np.Namespace, Name: np.Name}
+		for j := range pods {
+			pod := &pods[j]
+			if pod.Namespace != np.Namespace {
+				continue
+			}
+			if !sel.Matches(labels.Set(pod.Labels)) {
+				continue
+			}
+			podRef := models.ResourceRef{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
+			addEdge(nodes, forward, reverse, edges, npRef, podRef, "selects",
+				fmt.Sprintf("NetworkPolicy/%s selects Pod/%s", np.Name, pod.Name))
+		}
+	}
+}
+
+// inferNodeSchedulingDeps links each Pod to the Node it's actually
+// scheduled on (pod.Spec.NodeName), only when that Node is among the
+// actually-collected Nodes — a NodeName with no matching collected Node
+// (an informer-visibility gap, not a real inconsistency) creates no
+// phantom Node, same discipline as every other Phase 2 inference
+// function. This gives the existing, UNMODIFIED Tarjan/Brandes
+// implementations a physical-placement signal they previously couldn't
+// see at all (pod.Spec.NodeName was only ever captured into the
+// PodNodes side-map, consumed solely by computeNodeDrain's own direct
+// scan — see docs/ai/KNOWN-ISSUES.md). PodNodes/computeNodeDrain are
+// untouched by this; this is purely additive.
+func inferNodeSchedulingDeps(
+	nodes map[string]models.ResourceRef,
+	forward map[string]map[string]bool,
+	reverse map[string]map[string]bool,
+	edges *[]models.BlastDependencyEdge,
+	pods []corev1.Pod,
+	k8sNodes []corev1.Node,
+) {
+	nodeExists := make(map[string]bool, len(k8sNodes))
+	for _, n := range k8sNodes {
+		nodeExists[n.Name] = true
+	}
+
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName == "" || !nodeExists[pod.Spec.NodeName] {
+			continue
+		}
+		podRef := models.ResourceRef{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
+		nodeRef := models.ResourceRef{Kind: "Node", Namespace: "", Name: pod.Spec.NodeName}
+		addEdge(nodes, forward, reverse, edges, podRef, nodeRef, "scheduled-on",
+			fmt.Sprintf("Pod/%s scheduled on Node/%s", pod.Name, pod.Spec.NodeName))
+	}
+}
 
 // buildHPATargets returns the set of refKeys for workloads targeted by HPAs.
 func buildHPATargets(hpas []autoscalingv1.HorizontalPodAutoscaler) map[string]bool {
@@ -295,6 +546,29 @@ func buildHPATargets(hpas []autoscalingv1.HorizontalPodAutoscaler) map[string]bo
 			Name:      hpa.Spec.ScaleTargetRef.Name,
 		}
 		result[refKey(ref)] = true
+	}
+	return result
+}
+
+// buildHPAMaxReplicas returns, for each HPA-targeted workload, the maximum
+// replica count its autoscaler could ever scale out to — the real capacity
+// ceiling used by the cascade simulation (cascade.go) to decide whether a
+// surviving replica set can actually absorb redistributed load, instead of
+// just knowing an HPA exists at all (which buildHPATargets' boolean alone
+// can't answer). A target covered by more than one HPA (misconfigured, but
+// not impossible) takes the highest of their MaxReplicas values.
+func buildHPAMaxReplicas(hpas []autoscalingv1.HorizontalPodAutoscaler) map[string]int32 {
+	result := make(map[string]int32)
+	for _, hpa := range hpas {
+		ref := models.ResourceRef{
+			Kind:      hpa.Spec.ScaleTargetRef.Kind,
+			Namespace: hpa.Namespace,
+			Name:      hpa.Spec.ScaleTargetRef.Name,
+		}
+		key := refKey(ref)
+		if existing, ok := result[key]; !ok || hpa.Spec.MaxReplicas > existing {
+			result[key] = hpa.Spec.MaxReplicas
+		}
 	}
 	return result
 }

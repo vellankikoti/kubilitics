@@ -6,6 +6,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/kubilitics/kubilitics-backend/internal/graph"
 	"github.com/kubilitics/kubilitics-backend/internal/intelligence/spof"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/validate"
 )
@@ -44,25 +45,23 @@ func (h *Handler) GetSPOFInventory(w http.ResponseWriter, r *http.Request) {
 		hasHPA := snap.NodeHasHPA[key]
 		hasPDB := snap.NodeHasPDB[key]
 
-		// Match the graph engine's SPOF determination: replicas <= 1 && !hasHPA && fanIn > 0
-		isSPOF := replicas <= 1 && !hasHPA && fanIn > 0
-
 		nodes = append(nodes, spof.NodeInfo{
-			ID:        key,
-			Name:      ref.Name,
-			Kind:      ref.Kind,
-			Namespace: ref.Namespace,
-			Replicas:  replicas,
-			HasPDB:    hasPDB,
-			HasHPA:    hasHPA,
+			ID:                  key,
+			Name:                ref.Name,
+			Kind:                ref.Kind,
+			Namespace:           ref.Namespace,
+			Replicas:            replicas,
+			HasPDB:              hasPDB,
+			HasHPA:              hasHPA,
+			IsArticulationPoint: snap.NodeArticulationPoint[key],
 		})
 
 		scores[key] = spof.ScoreInfo{
 			Score:  snap.NodeScores[key],
-			Level:  criticalityLevelFromScore(snap.NodeScores[key]),
+			Level:  graph.CriticalityLevel(snap.NodeScores[key]),
 			FanIn:  fanIn,
 			FanOut: fanOut,
-			IsSPOF: isSPOF,
+			IsSPOF: snap.IsSPOF(key),
 		}
 	}
 
@@ -119,18 +118,4 @@ func (h *Handler) GetSPOFInventory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, inventory)
-}
-
-// criticalityLevelFromScore mirrors graph.criticalityLevel (unexported).
-func criticalityLevelFromScore(score float64) string {
-	switch {
-	case score >= 75:
-		return "critical"
-	case score >= 50:
-		return "high"
-	case score >= 25:
-		return "medium"
-	default:
-		return "low"
-	}
 }

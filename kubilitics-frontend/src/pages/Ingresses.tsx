@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { PageLayout } from '@/components/layout/PageLayout';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import {
  Search,
  Filter,
@@ -48,13 +49,13 @@ import {
 import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useK8sResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { useK8sResourceList, useServerPaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { IngressWizard } from '@/components/wizards';
 import { ResourceExportDropdown, ResourceCommandBar, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, NamespaceBadge, NamespaceFilter, ResourceListTableToolbar } from '@/components/list';
 import { IngressIcon } from '@/components/icons/KubernetesIcons';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { toast } from '@/components/ui/sonner';
@@ -148,14 +149,58 @@ export default function Ingresses() {
  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
  const [showTableFilters, setShowTableFilters] = useState(false);
 
+ const [pageSize, setPageSize] = useState(10);
+ const [pageIndex, setPageIndex] = useState(0);
+
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+ const debouncedSearch = useDebouncedValue(searchQuery, 250);
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
  const { isConnected } = useConnectionStatus();
- const { data, isLoading, isError, isFetching, dataUpdatedAt, refetch } = useK8sResourceList<K8sIngress>('ingresses', undefined, { limit: 5000 });
+
+ // Server-side pagination path (backend + informer cache) — avoids ever
+ // fetching the full unbounded resource list for this kind.
+ const {
+   data: serverItems,
+   isLoading: serverIsLoading,
+   isError: serverIsError,
+   isFetching: serverIsFetching,
+   dataUpdatedAt: serverDataUpdatedAt,
+   refetch: serverRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<K8sIngress>('ingresses', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+
+ // Fallback: direct K8s / non-backend mode
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<K8sIngress>('ingresses', undefined, {
+   limit: 500,
+   enabled: !isBackendAvailable,
+ });
+
+ const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
+ const isError = isBackendAvailable ? serverIsError : fallbackIsError;
+ const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const rawItems: K8sIngress[] = useMemo(() => {
+   if (isBackendAvailable) return isConnected ? serverItems : [];
+   return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
+ }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('ingresses');
  const patchIngressResource = usePatchK8sResource('ingresses');
 
- // eslint-disable-next-line react-hooks/exhaustive-deps
- const ingresses: Ingress[] = isConnected && data?.items
- ? (data.items as K8sIngress[]).map((ing) => {
+ const ingresses: Ingress[] = useMemo(() =>
+ rawItems.map((ing) => {
  const hosts = ing.spec?.rules?.map((r) => r.host).filter(Boolean).join(', ') || '*';
  const lbIngress = ing.status?.loadBalancer?.ingress?.[0];
  const address = lbIngress?.ip || lbIngress?.hostname || '<pending>';
@@ -178,22 +223,26 @@ export default function Ingresses() {
  creationTimestamp: ing.metadata?.creationTimestamp,
  status: address === '<pending>' ? 'Degraded' as const : 'Healthy' as const,
  };
- })
- : [];
+ }), [rawItems]);
 
  const stats = useMemo(() => ({
- total: ingresses.length,
+ total: isBackendAvailable ? serverTotal : ingresses.length,
  healthy: ingresses.filter(i => i.status === 'Healthy').length,
  degraded: ingresses.filter(i => i.status === 'Degraded' || i.status === 'Error').length,
  tlsEnabled: ingresses.filter(i => i.tls).length,
  tlsExpiring: 0,
- }), [ingresses]);
+ }), [ingresses, isBackendAvailable, serverTotal]);
 
  const namespaces = useMemo(() => {
  return Array.from(new Set(ingresses.map(i => i.namespace))).sort();
  }, [ingresses]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter; ingress class
+ // filtering still needs to happen client-side (no server fieldSelector for it).
+ return ingresses.filter(ing => !filterByClass || ing.class === filterByClass);
+ }
  return ingresses.filter(ing => {
  const matchesSearch = ing.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
  ing.namespace.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -202,7 +251,7 @@ export default function Ingresses() {
  const matchesClass = !filterByClass || ing.class === filterByClass;
  return matchesSearch && matchesNamespace && matchesClass;
  });
- }, [ingresses, searchQuery, selectedNamespaces, filterByClass]);
+ }, [isBackendAvailable, ingresses, searchQuery, selectedNamespaces, filterByClass]);
 
  const ingressesTableConfig: ColumnConfig<Ingress>[] = useMemo(() => [
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: false },
@@ -226,18 +275,41 @@ export default function Ingresses() {
 
  const { filteredAndSortedItems: filteredIngresses, distinctValuesByColumn, valueCountsByColumn, columnFilters, setColumnFilter, sortKey, sortOrder, setSort, clearAllFilters, hasActiveFilters } = useTableFiltersAndSort(itemsAfterSearchAndNs, { columns: ingressesTableConfig, defaultSortKey: 'name', defaultSortOrder: 'asc' });
 
+ // Push the user's column-header sort down to the server so pagination stays correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
  const columnVisibility = useColumnVisibility({ tableId: 'ingresses', columns: INGRESSES_COLUMNS_FOR_VISIBILITY, alwaysVisible: ['name'] });
- const [pageSize, setPageSize] = useState(10);
- const [pageIndex, setPageIndex] = useState(0);
- const totalFiltered = filteredIngresses.length;
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredIngresses.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredIngresses.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredIngresses IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredIngresses : filteredIngresses.slice(start, start + pageSize);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
+
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No ingresses' : undefined),
+ }
+ : {
+ rangeLabel: totalFiltered > 0
+ ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}`
+ : 'No ingresses',
+ hasPrev: safePageIndex > 0,
+ hasNext: start + pageSize < totalFiltered,
+ onPrev: () => setPageIndex((i) => Math.max(0, i - 1)),
+ onNext: () => setPageIndex((i) => Math.min(totalPages - 1, i + 1)),
+ currentPage: safePageIndex + 1,
+ totalPages: Math.max(1, totalPages),
+ onPageChange: (p: number) => setPageIndex(Math.max(0, Math.min(p - 1, totalPages - 1))),
+ };
 
  const groupedOnPage = useMemo(() => {
  if (listView === 'flat' || itemsOnPage.length === 0) return [];
@@ -347,11 +419,11 @@ spec:
  const map = new Map<string, Record<string, string>>();
  for (const key of selectedItems) {
  const [ns, n] = key.split('/');
- const raw = (data?.items ?? []).find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
+ const raw = rawItems.find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
  if (raw) map.set(key, raw.metadata?.labels ?? {});
  }
  return map;
- }, [selectedItems, data?.items]);
+ }, [selectedItems, rawItems]);
 
  const isAllSelected = multiSelect.isAllSelected(allIngressKeys);
  const isSomeSelected = multiSelect.isSomeSelected(allIngressKeys);
@@ -500,7 +572,7 @@ spec:
  footer={
  <div className="flex items-center justify-between flex-wrap gap-2">
  <div className="flex items-center gap-3">
- <span className="text-sm text-muted-foreground">{totalFiltered > 0 ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}` : 'No ingresses'}</span>
+ <span className="text-sm text-muted-foreground">{pagination.rangeLabel}</span>
  <DropdownMenu>
  <DropdownMenuTrigger asChild>
  <Button variant="outline" size="sm" className="gap-2">{pageSize} per page<ChevronDown className="h-4 w-4 opacity-50" /></Button>
@@ -512,7 +584,7 @@ spec:
  </DropdownMenuContent>
  </DropdownMenu>
  </div>
- <ListPagination hasPrev={safePageIndex > 0} hasNext={start + pageSize < totalFiltered} onPrev={() => setPageIndex((i) => Math.max(0, i - 1))} onNext={() => setPageIndex((i) => Math.min(totalPages - 1, i + 1))} currentPage={safePageIndex + 1} totalPages={Math.max(1, totalPages)} onPageChange={(p) => setPageIndex(Math.max(0, p - 1))} dataUpdatedAt={dataUpdatedAt} isFetching={isFetching} />
+ <ListPagination hasPrev={pagination.hasPrev} hasNext={pagination.hasNext} onPrev={pagination.onPrev} onNext={pagination.onNext} currentPage={pagination.currentPage} totalPages={pagination.totalPages} onPageChange={pagination.onPageChange} dataUpdatedAt={dataUpdatedAt} isFetching={isFetching} />
  </div>
  }
  >

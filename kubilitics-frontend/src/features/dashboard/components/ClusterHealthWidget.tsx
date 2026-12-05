@@ -9,6 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Progress } from "@/components/ui/progress";
 import { useClusterOverview } from "@/hooks/useClusterOverview";
+import { useClusterSummary } from "@/hooks/useClusterSummary";
 import { useHealthScore } from "@/hooks/useHealthScore";
 import { useClusterReachability } from "@/hooks/useClusterReachability";
 import { useActiveCluster } from "@/stores/clusterPresenceStore";
@@ -45,6 +46,12 @@ export const ClusterHealthWidget = () => {
   const overview = useClusterOverview(clusterId);
   const healthScore = useHealthScore();
   const reachability = useClusterReachability(clusterId);
+  // Same query useHealthScore already fetches internally (same queryKey —
+  // React Query dedupes, no extra request) — read here too so the
+  // "Connecting…" state below can show real progress instead of a bare
+  // spinner that looks identical whether the connection is slow-but-working
+  // or genuinely stuck. See docs/ai/KNOWN-ISSUES.md's slow-connect entry.
+  const summaryForSyncProgress = useClusterSummary(clusterId);
   // Final review, Critical #2: real data (a health score) may only ever
   // render when reachability is positively 'connected' — never merely
   // "not confirmed unreachable". 'connecting'/'unknown' previously fell
@@ -133,7 +140,15 @@ export const ClusterHealthWidget = () => {
         ) : isConnecting && hasIdentity ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3" role="status" aria-label="Connecting to cluster">
             <div className="h-40 w-40 rounded-full border-4 border-muted animate-pulse" />
-            <p className="text-xs text-muted-foreground">Connecting to cluster…</p>
+            <p className="text-xs text-muted-foreground">
+              {(() => {
+                const total = summaryForSyncProgress.data?.informer_caches_total ?? 0;
+                const synced = summaryForSyncProgress.data?.informer_caches_synced ?? 0;
+                return total > 0
+                  ? `Connecting to cluster… ${synced}/${total} resource caches ready`
+                  : 'Connecting to cluster…';
+              })()}
+            </p>
           </div>
         ) : !hasData ? (
           <div className="flex-1 flex items-center justify-center">

@@ -53,9 +53,14 @@ func buildMutatorFixture() *graph.GraphSnapshot {
 		NodeScores:   map[string]float64{"Deployment/default/api": 55.0, "Service/default/api": 30.0, "Deployment/staging/worker": 40.0},
 		NodeReplicas: map[string]int{"Deployment/default/api": 3, "Deployment/staging/worker": 1},
 		NodeHasHPA:   map[string]bool{"Deployment/default/api": true, "Deployment/staging/worker": false},
-		NodeHasPDB:   map[string]bool{},
-		NodeIngress:  map[string][]string{},
-		NodeRisks:    map[string][]models.RiskIndicator{},
+		// Deployment/default/api's real HPA ceiling — without this, the
+		// zero-value default (no headroom at all) would make it look
+		// capacity-exceeded despite HasHPA=true (see spof_test.go's
+		// identical trap, documented there).
+		NodeMaxReplicas: map[string]int32{"Deployment/default/api": 10},
+		NodeHasPDB:      map[string]bool{},
+		NodeIngress:     map[string][]string{},
+		NodeRisks:       map[string][]models.RiskIndicator{},
 		Namespaces:   map[string]bool{"default": true, "staging": true},
 		TotalWorkloads: 6,
 	}

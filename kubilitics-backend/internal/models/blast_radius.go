@@ -52,10 +52,54 @@ type BlastRadiusResult struct {
 	DependencyChain []BlastDependencyEdge `json:"dependencyChain"`
 	RiskIndicators  []RiskIndicator       `json:"riskIndicators"`
 
+	// Cascade is the load-redistribution cascade simulation result (see
+	// internal/graph/cascade.go) — distinguishes resources that merely
+	// touch the dependency graph from ones that actually fail due to
+	// capacity exhaustion after load redistribution. Nil for failure
+	// modes where "lost capacity" isn't a coherent concept (namespace
+	// deletion — everything in scope is gone regardless of capacity).
+	Cascade *CascadeAnalysis `json:"cascade,omitempty"`
+
 	// Graph metadata
 	GraphNodeCount   int   `json:"graphNodeCount"`
 	GraphEdgeCount   int   `json:"graphEdgeCount"`
 	GraphStalenessMs int64 `json:"graphStalenessMs"`
+}
+
+// CascadeAnalysis is the result of simulating load-redistribution cascading
+// failure (Motter–Lai model) on top of the deterministic blast-radius BFS.
+// See internal/graph/cascade.go for the algorithm.
+type CascadeAnalysis struct {
+	// Triggered is true if the cascade grew beyond the directly-lost
+	// resources — i.e. at least one resource failed due to capacity
+	// exhaustion from redistributed load, not just direct removal.
+	Triggered   bool          `json:"triggered"`
+	MaxDepth    int           `json:"maxDepth"`
+	Waves       []CascadeWave `json:"waves"`
+	Explanation string        `json:"explanation"`
+}
+
+// CascadeWave is one step of the cascade simulation.
+type CascadeWave struct {
+	Depth int `json:"depth"`
+	// Trigger is "initial-failure" (directly removed by the simulated
+	// failure) or "capacity-exceeded" (failed because redistributed load
+	// from an earlier wave exceeded its available capacity).
+	Trigger   string            `json:"trigger"`
+	Resources []CascadeResource `json:"resources"`
+}
+
+// CascadeResource is one resource's state within a cascade wave.
+type CascadeResource struct {
+	Resource ResourceRef `json:"resource"`
+	// LoadFactor is originalReplicas/survivingReplicas for a workload
+	// that lost some but not all of its replicas this wave — how much
+	// more load each surviving replica must absorb under the uniform-
+	// per-replica-load assumption (see cascade.go). 0 for resources that
+	// cascade-failed by inheriting a failed upstream dependency rather
+	// than losing their own replicas.
+	LoadFactor       float64 `json:"loadFactor"`
+	CapacityExceeded bool    `json:"capacityExceeded"`
 }
 
 // Remediation is a suggested action to reduce the blast radius of a resource.

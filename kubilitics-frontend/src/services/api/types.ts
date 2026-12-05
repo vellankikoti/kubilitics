@@ -104,6 +104,13 @@ export interface BackendClusterSummary {
   stale?: boolean;
   /** ISO timestamp of the cached snapshot; set only when stale=true. */
   stale_as_of?: string;
+  /** How many of this cluster's resource-kind caches have finished their
+   *  initial sync right now, out of how many are registered — lets the UI
+   *  show real warm-up progress ("18/26 resource caches ready") instead of
+   *  an undifferentiated spinner during a brand-new connection. Both
+   *  omitted/0 when no informer cache exists yet for this cluster. */
+  informer_caches_synced?: number;
+  informer_caches_total?: number;
 }
 
 /** Cluster overview shape from GET /api/v1/clusters/{clusterId}/overview (dashboard snapshot). */

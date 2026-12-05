@@ -54,8 +54,8 @@ func computeDiff(original, mutated *graph.GraphSnapshot) diffResult {
 		}
 		scoreBefore := original.NodeScores[key]
 		scoreAfter := mutated.NodeScores[key]
-		wasSPOF := isSPOF(original, key)
-		nowSPOF := isSPOF(mutated, key)
+		wasSPOF := original.IsSPOF(key)
+		nowSPOF := mutated.IsSPOF(key)
 
 		// Only report as modified if score changed by > 0.1 or SPOF status flipped
 		scoreDelta := scoreAfter - scoreBefore
@@ -123,8 +123,8 @@ func computeDiff(original, mutated *graph.GraphSnapshot) diffResult {
 		if _, existsBefore := original.Nodes[key]; !existsBefore {
 			continue
 		}
-		wasSPOF := isSPOF(original, key)
-		nowSPOF := isSPOF(mutated, key)
+		wasSPOF := original.IsSPOF(key)
+		nowSPOF := mutated.IsSPOF(key)
 		if !wasSPOF && nowSPOF {
 			result.NewSPOFs = append(result.NewSPOFs, NodeInfo{
 				Key:       key,
@@ -141,8 +141,8 @@ func computeDiff(original, mutated *graph.GraphSnapshot) diffResult {
 		if _, existsAfter := mutated.Nodes[key]; !existsAfter {
 			continue
 		}
-		wasSPOF := isSPOF(original, key)
-		nowSPOF := isSPOF(mutated, key)
+		wasSPOF := original.IsSPOF(key)
+		nowSPOF := mutated.IsSPOF(key)
 		if wasSPOF && !nowSPOF {
 			result.ResolvedSPOFs = append(result.ResolvedSPOFs, NodeInfo{
 				Key:       key,

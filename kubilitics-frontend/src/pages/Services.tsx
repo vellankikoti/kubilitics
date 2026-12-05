@@ -47,7 +47,7 @@ import {
 import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { useK8sResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { useK8sResourceList, useServerPaginatedResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
@@ -58,7 +58,7 @@ import { ResourceExportDropdown, ListPagination, PAGE_SIZE_OPTIONS, ResourceComm
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { ServiceIcon } from '@/components/icons/KubernetesIcons';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
@@ -227,24 +227,62 @@ export default function Services() {
  const [pageSize, setPageSize] = useState(10);
  const [pageIndex, setPageIndex] = useState(0);
 
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+
  const { isConnected } = useConnectionStatus();
  const backendBaseUrl = getEffectiveBackendBaseUrl(useBackendConfigStore((s) => s.backendBaseUrl));
  const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
  const activeCluster = useActiveCluster();
  const currentClusterId = useActiveClusterId();
  const clusterId = currentClusterId ?? null;
- const { data, isLoading, isError, isFetching, dataUpdatedAt, refetch } = useK8sResourceList<ServiceResource>('services', undefined, { limit: 5000 });
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
+ // Server-side pagination path (backend + informer cache) — avoids ever
+ // fetching the full unbounded resource list for this kind.
+ const {
+   data: serverItems,
+   isLoading: serverIsLoading,
+   isError: serverIsError,
+   isFetching: serverIsFetching,
+   dataUpdatedAt: serverDataUpdatedAt,
+   refetch: serverRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<ServiceResource>('services', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+
+ // Fallback: direct K8s / non-backend mode
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<ServiceResource>('services', undefined, {
+   limit: 500,
+   enabled: !isBackendAvailable,
+ });
+
+ const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
+ const isError = isBackendAvailable ? serverIsError : fallbackIsError;
+ const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const rawItems: ServiceResource[] = useMemo(() => {
+   if (isBackendAvailable) return isConnected ? serverItems : [];
+   return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
+ }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('services');
  const createResource = useCreateK8sResource('services');
  const patchServiceResource = usePatchK8sResource('services');
 
- // eslint-disable-next-line react-hooks/exhaustive-deps
- const services: Service[] = isConnected && data?.items
- ? (data.items ?? []).map(transformServiceResource)
- : [];
+ const services: Service[] = useMemo(() => rawItems.map(transformServiceResource), [rawItems]);
 
  const stats = useMemo(() => {
- const total = services.length;
+ const total = isBackendAvailable ? serverTotal : services.length;
  const clusterIP = services.filter(s => s.type === 'ClusterIP').length;
  const nodePort = services.filter(s => s.type === 'NodePort').length;
  const loadBalancer = services.filter(s => s.type === 'LoadBalancer').length;
@@ -261,13 +299,17 @@ export default function Services() {
  externalName,
  unhealthyEndpoints: 0, // computed from endpointsMap after first page load; optional enhancement
  };
- }, [services]);
+ }, [services, isBackendAvailable, serverTotal]);
 
  const namespaces = useMemo(() => {
  return Array.from(new Set(services.map(s => s.namespace))).sort();
  }, [services]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter.
+ return services;
+ }
  return services.filter(svc => {
  const q = debouncedSearch.toLowerCase();
  const matchesSearch = !q || svc.name.toLowerCase().includes(q) ||
@@ -276,7 +318,7 @@ export default function Services() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(svc.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [services, debouncedSearch, selectedNamespaces]);
+ }, [isBackendAvailable, services, debouncedSearch, selectedNamespaces]);
 
  const servicesTableConfig: ColumnConfig<Service>[] = useMemo(() => [
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: true },
@@ -302,17 +344,25 @@ export default function Services() {
 
  const { filteredAndSortedItems: filteredServices, distinctValuesByColumn, valueCountsByColumn, columnFilters, setColumnFilter, sortKey, sortOrder, setSort, clearAllFilters, hasActiveFilters } = useTableFiltersAndSort(itemsAfterSearchAndNs, { columns: servicesTableConfig, defaultSortKey: 'name', defaultSortOrder: 'asc' });
 
+ // Push the user's column-header sort down to the server so pagination stays
+ // correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
  const columnVisibility = useColumnVisibility({
  tableId: 'services',
  columns: SERVICES_COLUMNS_FOR_VISIBILITY,
  alwaysVisible: ['name'],
  });
 
- const totalFiltered = filteredServices.length;
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredServices.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredServices.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredServices IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredServices : filteredServices.slice(start, start + pageSize);
 
  const groupedOnPage = useMemo(() => {
  if (listView === 'flat' || itemsOnPage.length === 0) return [];
@@ -368,15 +418,20 @@ export default function Services() {
  }, [endpointQueries, itemsOnPage]);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = {
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No services' : undefined),
+ }
+ : {
  rangeLabel: totalFiltered > 0
  ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}`
  : 'No services',
@@ -473,11 +528,11 @@ spec:
  const map = new Map<string, Record<string, string>>();
  for (const key of selectedItems) {
  const [ns, n] = key.split('/');
- const raw = (data?.items ?? []).find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
+ const raw = rawItems.find((r) => r.metadata?.namespace === ns && r.metadata?.name === n);
  if (raw) map.set(key, raw.metadata?.labels ?? {});
  }
  return map;
- }, [selectedItems, data?.items]);
+ }, [selectedItems, rawItems]);
 
  const isAllSelected = multiSelect.isAllSelected(allServiceKeys);
  const isSomeSelected = multiSelect.isSomeSelected(allServiceKeys);

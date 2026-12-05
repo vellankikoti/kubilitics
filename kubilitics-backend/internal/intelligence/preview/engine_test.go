@@ -160,6 +160,13 @@ func TestAnalyzeManifest_SPOFDetection_ReplicaReduction(t *testing.T) {
 	engine := NewEngine()
 	snap := buildTestSnapshot()
 
+	// buildTestSnapshot's default HasHPA=true for web-api would (correctly,
+	// per the canonical IsSPOF rule) suppress the SPOF flag even at 1
+	// replica, since an autoscaler can add more under load — that's exactly
+	// the compliance_bridge.go drift bug this consolidation fixed elsewhere.
+	// This test wants to exercise the no-HPA case specifically.
+	snap.NodeHasHPA["Deployment/default/web-api"] = false
+
 	// Manifest reduces web-api from 3 replicas to 1.
 	manifest := `
 apiVersion: apps/v1

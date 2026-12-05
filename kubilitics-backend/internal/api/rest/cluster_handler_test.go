@@ -40,6 +40,10 @@ type mockClusterService struct {
 	overview      map[string]interface{}
 	workloads     map[string]interface{}
 	clientMap     map[string]*k8s.Client
+	// informerManager, when set, is returned by GetInformerManager for
+	// every cluster ID — nil (the zero value) preserves every existing
+	// test's behavior unchanged.
+	informerManager *k8s.InformerManager
 }
 
 func (m *mockClusterService) ListClusters(ctx context.Context) ([]*models.Cluster, error) {
@@ -175,7 +179,7 @@ func (m *mockClusterService) ReconnectCluster(ctx context.Context, id string) (*
 	return nil, errClusterNotFound
 }
 func (m *mockClusterService) GetInformerManager(_ string) *k8s.InformerManager {
-	return nil
+	return m.informerManager
 }
 
 func (m *mockClusterService) GetOrReconnectClient(_ context.Context, id string) (*k8s.Client, error) {

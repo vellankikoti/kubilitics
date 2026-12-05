@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,83 @@ func TestComputeResilience_NakedPod(t *testing.T) {
 	})
 	if detail.Score > 80 {
 		t.Errorf("expected low resilience for naked pod, got %d", detail.Score)
+	}
+}
+
+// TestComputeResilience_ControlledPodReflectsOwnerPosture locks in a real
+// bug found via live verification of the RPN criticality rewrite: a
+// controlled Pod used to score a flat 100 resilience regardless of its
+// owning workload's actual replica/HPA/PDB posture (the Pod case only
+// checked HasController), even though Replicas/HasHPA/HasPDB are already
+// resolved up to the owner by the caller. That was survivable under the
+// old additive combination (resilience capped at a 25% weight) but became
+// a real bug under RPN's multiplicative combination: a coredns Pod with
+// only 2 replicas and no HPA/PDB scored overall criticality 0 ("low")
+// despite the cascade engine correctly showing it takes down a dependent
+// Service, because resilience=100 forced Occurrence=0, zeroing the whole
+// product. A controlled Pod must now score the same as its owner would.
+func TestComputeResilience_ControlledPodReflectsOwnerPosture(t *testing.T) {
+	podDetail := computeResilience(ResilienceInput{
+		Kind: "Pod", Replicas: 2, HasHPA: false, HasPDB: false, HasController: true,
+	})
+	deploymentDetail := computeResilience(ResilienceInput{
+		Kind: "Deployment", Replicas: 2, HasHPA: false, HasPDB: false, HasController: true,
+	})
+	if podDetail.Score != deploymentDetail.Score {
+		t.Errorf("a controlled Pod should score identically to its owner's kind given the same owner-resolved inputs: Pod=%d, Deployment=%d", podDetail.Score, deploymentDetail.Score)
+	}
+	if podDetail.Score >= 100 {
+		t.Errorf("expected a 2-replica, no-HPA, no-PDB Pod's resilience to reflect that poor posture, got a flat %d", podDetail.Score)
+	}
+}
+
+// TestComputeResilience_ServiceReflectsBackingWorkloadPosture locks in
+// the Phase 0 P1 fix: a Service used to score a flat 100 resilience
+// unconditionally — the "Service" case appended a factor note claiming
+// "Resilience from backing workload" but never actually read
+// Replicas/HasHPA/HasPDB. A Service fronting a fragile single-replica,
+// no-HPA, no-PDB Deployment must now score the same as that Deployment
+// would (the caller, builder.go, resolves these from the real backing
+// workload via the existing Service->owner "selects" edge).
+func TestComputeResilience_ServiceReflectsBackingWorkloadPosture(t *testing.T) {
+	serviceDetail := computeResilience(ResilienceInput{
+		Kind: "Service", Replicas: 1, HasHPA: false, HasPDB: false,
+	})
+	deploymentDetail := computeResilience(ResilienceInput{
+		Kind: "Deployment", Replicas: 1, HasHPA: false, HasPDB: false,
+	})
+	if serviceDetail.Score != deploymentDetail.Score {
+		t.Errorf("a Service should score identically to its backing workload's kind given the same resolved inputs: Service=%d, Deployment=%d", serviceDetail.Score, deploymentDetail.Score)
+	}
+	if serviceDetail.Score >= 100 {
+		t.Errorf("expected a 1-replica, no-HPA, no-PDB backing workload's resilience to reflect that poor posture, got a flat %d", serviceDetail.Score)
+	}
+}
+
+// TestComputeResilience_ServiceWithNoBackingWorkloadKeepsFlat100 pins the
+// deliberate no-signal fallback: when a Service's backing workload
+// couldn't be resolved at all (no selector match, external/manually-
+// managed Service), builder.go leaves Replicas at 0 — there's no real
+// posture to read, so this must keep today's flat-100 score, not invent
+// a penalty from the absence of data.
+func TestComputeResilience_ServiceWithNoBackingWorkloadKeepsFlat100(t *testing.T) {
+	detail := computeResilience(ResilienceInput{
+		Kind: "Service", Replicas: 0, HasHPA: false, HasPDB: false,
+	})
+	if detail.Score != 100 {
+		t.Errorf("a Service with no resolvable backing workload should keep the flat-100 no-signal default, got %d", detail.Score)
+	}
+}
+
+// TestComputeResilience_ServiceWellProtectedBackingWorkload confirms the
+// fix isn't one-directional: a Service fronting a genuinely robust
+// workload should score well, not just penalize fragile ones.
+func TestComputeResilience_ServiceWellProtectedBackingWorkload(t *testing.T) {
+	detail := computeResilience(ResilienceInput{
+		Kind: "Service", Replicas: 5, HasHPA: true, HasPDB: true,
+	})
+	if detail.Score < 80 {
+		t.Errorf("expected a Service fronting a well-protected backing workload to score >= 80, got %d", detail.Score)
 	}
 }
 
@@ -101,6 +179,37 @@ func TestComputeOverallCriticality_HighImpact(t *testing.T) {
 	}
 }
 
+// TestComputeOverallCriticality_ExcellentRecoverySuppressesRisk is the test
+// that actually proves the FMEA/RPN switch does what it's for: under the
+// old additive model, Recovery was capped at a 15% weight, so even
+// excellent recovery could barely move the overall score. Under RPN's
+// multiplicative combination, excellent detectability/recovery
+// meaningfully suppresses overall risk even when resilience/exposure/
+// impact are all bad — matching how FMEA treats a well-controlled failure
+// mode as lower priority than an identical but undetectable one.
+//
+// Hand-computed before writing this test (not reverse-engineered from
+// whatever the code happened to produce): resilience=10 -> occurrence=0.9;
+// exposure=90, impact=90 -> severity=0.9; recovery=95 -> detection=0.05.
+// cbrt(0.9*0.9*0.05)*100 = cbrt(0.0405)*100 ≈ 34.3.
+func TestComputeOverallCriticality_ExcellentRecoverySuppressesRisk(t *testing.T) {
+	scores := models.SubScores{
+		Resilience: models.SubScoreDetail{Score: 10},
+		Exposure:   models.SubScoreDetail{Score: 90},
+		Recovery:   models.SubScoreDetail{Score: 95},
+		Impact:     models.SubScoreDetail{Score: 90},
+	}
+	crit := computeOverallCriticality(scores)
+	const want = 34.3
+	const tolerance = 0.5
+	if math.Abs(crit-want) > tolerance {
+		t.Errorf("got %.2f, want %.1f ± %.1f (excellent recovery should pull an otherwise-severe case down to 'medium', not 'critical')", crit, want, tolerance)
+	}
+	if got := CriticalityLevel(crit); got != "medium" {
+		t.Errorf("CriticalityLevel(%.2f) = %q, want \"medium\"", crit, got)
+	}
+}
+
 func TestCriticalityLevelV2(t *testing.T) {
 	tests := []struct {
 		score float64
@@ -109,9 +218,9 @@ func TestCriticalityLevelV2(t *testing.T) {
 		{80, "critical"}, {55, "high"}, {30, "medium"}, {10, "low"},
 	}
 	for _, tt := range tests {
-		got := criticalityLevelV2(tt.score)
+		got := CriticalityLevel(tt.score)
 		if got != tt.want {
-			t.Errorf("criticalityLevelV2(%.0f) = %s, want %s", tt.score, got, tt.want)
+			t.Errorf("CriticalityLevel(%.0f) = %s, want %s", tt.score, got, tt.want)
 		}
 	}
 }
@@ -297,5 +406,74 @@ func TestComputeConfidence_StaleTraces(t *testing.T) {
 	}
 	if !strings.Contains(staleNote, "old") {
 		t.Errorf("stale note should mention age, got: %s", staleNote)
+	}
+}
+
+func TestScoreNode_SPOFScoresHigherThanWellProtected(t *testing.T) {
+	spofKey := "Deployment/default/spof"
+	protectedKey := "Deployment/default/protected"
+	forward := map[string]map[string]bool{}
+	reverse := map[string]map[string]bool{
+		spofKey:      {"Service/default/dep1": true},
+		protectedKey: {"Service/default/dep2": true},
+	}
+
+	spofScore, spofRisks := ScoreNode(NodeScoreInput{
+		Key: spofKey, Kind: "Deployment", Replicas: 1, HasHPA: false, HasPDB: false,
+		HasController: true, FanIn: 1, Forward: forward, Reverse: reverse,
+	})
+	protectedScore, protectedRisks := ScoreNode(NodeScoreInput{
+		// MaxReplicas must reflect a real HPA ceiling here — the
+		// zero-value default means "no headroom at all," which would
+		// make this "well-protected" fixture look capacity-exceeded
+		// despite HasHPA=true (same trap documented in spof_test.go).
+		Key: protectedKey, Kind: "Deployment", Replicas: 5, HasHPA: true, HasPDB: true, MaxReplicas: 10,
+		HasController: true, FanIn: 1, Forward: forward, Reverse: reverse,
+	})
+
+	if spofScore <= protectedScore {
+		t.Errorf("expected SPOF-shaped node to score higher criticality than well-protected node, got spof=%.2f protected=%.2f", spofScore, protectedScore)
+	}
+	if len(spofRisks) == 0 {
+		t.Error("expected risk indicators for the SPOF-shaped node")
+	}
+	foundSPOFRisk := false
+	for _, r := range spofRisks {
+		if r.Title == "Single Point of Failure" {
+			foundSPOFRisk = true
+		}
+	}
+	if !foundSPOFRisk {
+		t.Errorf("expected a 'Single Point of Failure' risk indicator, got %+v", spofRisks)
+	}
+	if len(protectedRisks) != 0 {
+		t.Errorf("expected no risk indicators for the well-protected node, got %+v", protectedRisks)
+	}
+}
+
+func TestScoreNode_ScoreWithinBounds(t *testing.T) {
+	key := "Deployment/default/app"
+	forward := map[string]map[string]bool{}
+	reverse := map[string]map[string]bool{key: {"Service/default/dep": true}}
+	score, _ := ScoreNode(NodeScoreInput{
+		Key: key, Kind: "Deployment", Replicas: 1, HasHPA: false, HasPDB: false,
+		HasController: true, FanIn: 1, Forward: forward, Reverse: reverse,
+	})
+	if score < 0 || score > 100 {
+		t.Errorf("ScoreNode result must be within [0,100], got %.2f", score)
+	}
+}
+
+func TestCriticalityLevel_MatchesV2Thresholds(t *testing.T) {
+	cases := []struct {
+		score float64
+		want  string
+	}{
+		{71, "critical"}, {70, "high"}, {45, "high"}, {44.9, "medium"}, {20, "medium"}, {19.9, "low"}, {0, "low"},
+	}
+	for _, c := range cases {
+		if got := CriticalityLevel(c.score); got != c.want {
+			t.Errorf("CriticalityLevel(%.1f) = %q, want %q", c.score, got, c.want)
+		}
 	}
 }

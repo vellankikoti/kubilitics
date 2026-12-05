@@ -52,8 +52,6 @@ func buildComplianceData(snap *graph.GraphSnapshot, namespaceFilter string) comp
 		replicas := snap.NodeReplicas[key]
 		hasPDB := snap.NodeHasPDB[key]
 		hasHPA := snap.NodeHasHPA[key]
-		fanIn := len(snap.Reverse[key])
-		isSPOF := replicas <= 1 && fanIn > 0
 
 		data.Workloads = append(data.Workloads, compliance.WorkloadInfo{
 			Name:      ref.Name,
@@ -62,7 +60,13 @@ func buildComplianceData(snap *graph.GraphSnapshot, namespaceFilter string) comp
 			Replicas:  replicas,
 			HasPDB:    hasPDB,
 			HasHPA:    hasHPA,
-			IsSPOF:    isSPOF,
+			// Canonical IsSPOF rule (see internal/graph/spof.go) — this used
+			// to inline `replicas<=1 && fanIn>0`, missing the !hasHPA check
+			// entirely, so an HPA-backed workload at its current low-water
+			// replica count was wrongly flagged SPOF for compliance
+			// purposes. Fixing this means some workloads that previously
+			// failed a SPOF-related CIS check will now correctly pass it.
+			IsSPOF: snap.IsSPOF(key),
 			// HasLimits, HasRequests, Privileged are not available from the
 			// graph snapshot today. When the graph builder adds container-level
 			// metadata these will be populated.
@@ -75,24 +79,10 @@ func buildComplianceData(snap *graph.GraphSnapshot, namespaceFilter string) comp
 		score := snap.NodeScores[key]
 		data.CriticalityScores[key] = compliance.ScoreInfo{
 			Score: score,
-			Level: criticalityLevel(score),
+			Level: graph.CriticalityLevel(score),
 		}
 	}
 
 	return data
-}
-
-// criticalityLevel maps a 0-100 score to a human-readable level.
-func criticalityLevel(score float64) string {
-	switch {
-	case score >= 80:
-		return "critical"
-	case score >= 60:
-		return "high"
-	case score >= 40:
-		return "medium"
-	default:
-		return "low"
-	}
 }
 

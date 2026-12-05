@@ -3,12 +3,17 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"k8s.io/apimachinery/pkg/api/meta"
+
 	"github.com/kubilitics/kubilitics-backend/internal/auth"
 	"github.com/kubilitics/kubilitics-backend/internal/config"
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
@@ -16,6 +21,101 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/safego"
 	"github.com/kubilitics/kubilitics-backend/internal/repository"
 )
+
+// wsResourceEventDebounceWindow bounds the broadcast rate for repeated
+// informer events on the SAME object (type+namespace+name) to at most one
+// outgoing message per window. A `var`, not a `const`, so tests can shrink
+// it for determinism — same pattern as internal/api/rest/handler.go's
+// liveListTimeout.
+//
+// Root cause this addresses: SetupInformerHandlers previously broadcast
+// every single informer Add/Update/Delete event individually and
+// immediately, for all 26 registered resource kinds. Hub.broadcast is a
+// 256-slot channel and a client whose own send buffer stays full past
+// broadcastSendTimeout gets disconnected (hub.go) — exactly what a burst
+// of rapid-fire events on a handful of flapping/thrashing objects (a
+// crash-looping pod's repeated status transitions is the common real-world
+// case, not just a synthetic worst case) can trigger, at precisely the
+// moment — high churn, e.g. a rolling deploy — a client most needs to stay
+// connected. This does not reduce the total number of DISTINCT objects
+// that change during a burst (that volume is real and must be delivered),
+// only the redundant repeat traffic for an object that changes multiple
+// times inside one short window — only the latest state is broadcast once
+// the window elapses, which is exactly the information clients care about.
+var wsResourceEventDebounceWindow = 50 * time.Millisecond
+
+// pendingResourceEvent is the latest-wins event held for a given
+// resourceType+namespace+name key while its debounce window is open.
+type pendingResourceEvent struct {
+	resourceType string
+	eventType    string
+	obj          interface{}
+}
+
+// resourceEventDebouncer coalesces rapid repeated events for the same
+// object into a single broadcast per wsResourceEventDebounceWindow. Safe
+// for concurrent use — informer event callbacks fire from client-go's own
+// goroutines, potentially for many kinds concurrently.
+type resourceEventDebouncer struct {
+	mu      sync.Mutex
+	pending map[string]*pendingResourceEvent
+	flush   func(resourceType, eventType string, obj interface{})
+}
+
+func newResourceEventDebouncer(flush func(resourceType, eventType string, obj interface{})) *resourceEventDebouncer {
+	return &resourceEventDebouncer{
+		pending: make(map[string]*pendingResourceEvent),
+		flush:   flush,
+	}
+}
+
+// debouncedEventKey identifies "the same object" across repeated events.
+// Falls back to a type+eventType-only key (no per-object coalescing, but
+// still correct — just not debounced) if the object doesn't carry
+// standard K8s metadata, which should never happen for real informer
+// objects but must not panic or drop an event if it somehow did.
+func debouncedEventKey(resourceType string, obj interface{}) string {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return fmt.Sprintf("%s//no-meta", resourceType)
+	}
+	return fmt.Sprintf("%s/%s/%s", resourceType, accessor.GetNamespace(), accessor.GetName())
+}
+
+// Add records eventType/obj as the latest state for this object. If no
+// window is already open for this object, one is started: it fires once,
+// wsResourceEventDebounceWindow after the FIRST event in the window (not
+// reset on every subsequent event), so a continuously-flapping object still
+// gets a bounded maximum broadcast latency rather than being starved
+// indefinitely by its own churn.
+func (d *resourceEventDebouncer) Add(resourceType, eventType string, obj interface{}) {
+	key := debouncedEventKey(resourceType, obj)
+
+	d.mu.Lock()
+	if existing, ok := d.pending[key]; ok {
+		// Window already open for this object — just update to the latest
+		// state; the already-scheduled timer will pick it up.
+		existing.eventType = eventType
+		existing.obj = obj
+		d.mu.Unlock()
+		return
+	}
+	d.pending[key] = &pendingResourceEvent{resourceType: resourceType, eventType: eventType, obj: obj}
+	d.mu.Unlock()
+
+	time.AfterFunc(wsResourceEventDebounceWindow, func() {
+		d.mu.Lock()
+		entry, ok := d.pending[key]
+		if ok {
+			delete(d.pending, key)
+		}
+		d.mu.Unlock()
+		if !ok {
+			return
+		}
+		d.flush(entry.resourceType, entry.eventType, entry.obj)
+	})
+}
 
 // Handler handles WebSocket connections
 type Handler struct {
@@ -34,6 +134,13 @@ type Handler struct {
 	// was never threaded through anywhere. Set via SetClusterID, the same
 	// setter pattern internal/k8s.Client.SetClusterID already uses.
 	clusterID string
+
+	// eventDebouncer coalesces rapid repeated informer events for the same
+	// object — see wsResourceEventDebounceWindow's doc comment. Lazily
+	// constructed in SetupInformerHandlers (NewHandler's signature is
+	// public API already relied on by informer_broadcast_test.go; adding a
+	// constructor parameter is avoidable).
+	eventDebouncer *resourceEventDebouncer
 }
 
 // SetClusterID sets the authoritative cluster identity this handler's
@@ -240,17 +347,21 @@ func (h *Handler) SetupInformerHandlers() {
 		"StorageClass", "HorizontalPodAutoscaler", "PodDisruptionBudget",
 	}
 
+	h.eventDebouncer = newResourceEventDebouncer(func(resourceType, eventType string, obj interface{}) {
+		// CONTAM-1: h.clusterID (set via SetClusterID) is this handler's
+		// informerMgr's real originating cluster — no longer hardcoded
+		// empty. BroadcastResourceEvent itself now refuses to broadcast
+		// (fails closed) if this is ever empty, so a caller that forgets
+		// to call SetClusterID cannot silently leak events unscoped.
+		if err := h.hub.BroadcastResourceEvent(h.clusterID, "", eventType, resourceType, obj); err != nil {
+			log.Printf("Failed to broadcast %s event for %s: %v", eventType, resourceType, err)
+		}
+	})
+
 	for _, resourceType := range resourceTypes {
 		rt := resourceType // Capture for closure
 		h.informerMgr.RegisterHandler(rt, func(eventType string, obj interface{}) {
-			// CONTAM-1: h.clusterID (set via SetClusterID) is this handler's
-			// informerMgr's real originating cluster — no longer hardcoded
-			// empty. BroadcastResourceEvent itself now refuses to broadcast
-			// (fails closed) if this is ever empty, so a caller that forgets
-			// to call SetClusterID cannot silently leak events unscoped.
-			if err := h.hub.BroadcastResourceEvent(h.clusterID, "", eventType, rt, obj); err != nil {
-				log.Printf("Failed to broadcast %s event for %s: %v", eventType, rt, err)
-			}
+			h.eventDebouncer.Add(rt, eventType, obj)
 		})
 	}
 }

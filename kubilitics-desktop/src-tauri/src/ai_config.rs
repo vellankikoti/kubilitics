@@ -860,7 +860,7 @@ mod tests {
     // Gap 6 — secure_store round-trip. Uses a temp HOME so the encrypted
     // file store writes to an isolated directory, never the real config.
     #[test]
-    #[serial_test::serial(ai_config_global_state)]
+    #[serial_test::serial(process_home_env_guard)]
     fn keyring_round_trip_mock_backend() {
         let tmp = tempfile::tempdir().expect("tempdir");
         unsafe {

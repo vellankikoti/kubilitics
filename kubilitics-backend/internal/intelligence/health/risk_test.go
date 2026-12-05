@@ -1,6 +1,7 @@
 package health
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -40,10 +41,15 @@ func TestRiskRankingSortsDescending(t *testing.T) {
 				{Key: "Deployment/bad/app1", Kind: "Deployment", Namespace: "bad", Replicas: 1, HasPDB: false, HasHPA: false, IsScalable: true, IsSPOF: true},
 			},
 		},
+		// Score set explicitly per namespace (bad > medium > good): the new
+		// max-RPN formula (maxWorkloadCriticality) needs a real Score to
+		// rank on, unlike the old 100-healthScore formula which didn't
+		// read CriticalityInfo at all. Fixture-completeness gap, not a
+		// production bug — same pattern as Feature 3's NodeMaxReplicas fix.
 		criticality: map[string]CriticalityInfo{
-			"Deployment/good/api":   {FanIn: 0},
-			"Deployment/medium/api": {FanIn: 1},
-			"Deployment/bad/app1":   {FanIn: 3},
+			"Deployment/good/api":   {FanIn: 0, Score: 5.0},
+			"Deployment/medium/api": {FanIn: 1, Score: 45.0},
+			"Deployment/bad/app1":   {FanIn: 3, Score: 95.0},
 		},
 		edges: nil,
 	}
@@ -78,26 +84,34 @@ func TestRiskRankingSortsDescending(t *testing.T) {
 	}
 }
 
-func TestRiskScoreIsInverseOfHealth(t *testing.T) {
+// TestRiskScoreIsMaxWorkloadCriticality replaces the old
+// TestRiskScoreIsInverseOfHealth: namespace risk is now the max RPN
+// criticality score among its workloads, not 100-healthScore. This is an
+// intentional behavior change mirroring Feature 2's own node-level fix
+// (worst case dominates, not an averaged/inverted blend), not a
+// regression — a namespace with one catastrophic resource and many
+// healthy ones must not have its risk score diluted.
+func TestRiskScoreIsMaxWorkloadCriticality(t *testing.T) {
 	data := &mockClusterData{
 		namespaces: []string{"ns1"},
 		workloads: map[string][]WorkloadInfo{
 			"ns1": {
-				{Key: "Deployment/ns1/app", Kind: "Deployment", Namespace: "ns1", Replicas: 3, HasPDB: true, HasHPA: true, IsScalable: true},
+				{Key: "Deployment/ns1/healthy", Kind: "Deployment", Namespace: "ns1", Replicas: 3, HasPDB: true, HasHPA: true, IsScalable: true},
+				{Key: "Deployment/ns1/bad", Kind: "Deployment", Namespace: "ns1", Replicas: 1, IsScalable: true, IsSPOF: true},
 			},
 		},
-		criticality: map[string]CriticalityInfo{},
-		edges:       nil,
+		criticality: map[string]CriticalityInfo{
+			"Deployment/ns1/healthy": {Score: 8.0},
+			"Deployment/ns1/bad":     {Score: 92.0, IsSPOF: true},
+		},
+		edges: nil,
 	}
 
 	report := ComputeHealthReport("test-cluster", data)
 	ranking := ComputeRiskRanking("test-cluster", data, report)
 
-	ns1Health := report.Namespaces[0].Score
-	ns1Risk := ranking.Namespaces[0].RiskScore
-
-	if ns1Risk != 100.0-ns1Health {
-		t.Errorf("risk score (%v) should be 100 - health score (%v) = %v", ns1Risk, ns1Health, 100.0-ns1Health)
+	if ranking.Namespaces[0].RiskScore != 92.0 {
+		t.Errorf("risk score should be the max workload criticality (92.0), got %v — a catastrophic resource must not be diluted by a healthy sibling", ranking.Namespaces[0].RiskScore)
 	}
 }
 
@@ -204,6 +218,93 @@ func TestTopRisksAllGood(t *testing.T) {
 	risks := buildTopRisks(components)
 	if len(risks) != 0 {
 		t.Errorf("expected no risks for good components, got %v", risks)
+	}
+}
+
+func TestRiskRankingTopFindingsSortedByScoreAndIncludesSPOFReason(t *testing.T) {
+	data := &mockClusterData{
+		namespaces: []string{"ns1"},
+		workloads: map[string][]WorkloadInfo{
+			"ns1": {
+				{Key: "Deployment/ns1/low", Kind: "Deployment", Namespace: "ns1", Name: "low", Replicas: 3, HasPDB: true, HasHPA: true, IsScalable: true},
+				{Key: "Deployment/ns1/high", Kind: "Deployment", Namespace: "ns1", Name: "high", Replicas: 1, IsScalable: true, IsSPOF: true},
+			},
+		},
+		criticality: map[string]CriticalityInfo{
+			"Deployment/ns1/low":  {Score: 10.0, HasPDB: true, HasHPA: true, IsScalable: true},
+			"Deployment/ns1/high": {Score: 90.0, IsSPOF: true, IsScalable: true},
+		},
+		edges: nil,
+	}
+
+	report := ComputeHealthReport("test-cluster", data)
+	ranking := ComputeRiskRanking("test-cluster", data, report)
+
+	if len(ranking.TopFindings) != 2 {
+		t.Fatalf("expected 2 findings, got %d", len(ranking.TopFindings))
+	}
+	if ranking.TopFindings[0].ResourceKey != "Deployment/ns1/high" {
+		t.Errorf("expected highest-scoring finding first, got %q", ranking.TopFindings[0].ResourceKey)
+	}
+	if !ranking.TopFindings[0].IsSPOF {
+		t.Error("expected top finding to be flagged IsSPOF")
+	}
+	found := false
+	for _, r := range ranking.TopFindings[0].Reasons {
+		if r == "Single point of failure — no redundancy if this resource fails" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected a SPOF reason in top finding, got %v", ranking.TopFindings[0].Reasons)
+	}
+}
+
+func TestRiskRankingTopFindingsLimitedTo10(t *testing.T) {
+	workloads := make([]WorkloadInfo, 0, 15)
+	criticality := make(map[string]CriticalityInfo, 15)
+	for i := 0; i < 15; i++ {
+		key := fmt.Sprintf("Deployment/ns1/app%d", i)
+		workloads = append(workloads, WorkloadInfo{Key: key, Kind: "Deployment", Namespace: "ns1", Replicas: 1, IsScalable: true, IsSPOF: true})
+		criticality[key] = CriticalityInfo{Score: float64(i + 1), IsSPOF: true, IsScalable: true}
+	}
+	data := &mockClusterData{
+		namespaces:  []string{"ns1"},
+		workloads:   map[string][]WorkloadInfo{"ns1": workloads},
+		criticality: criticality,
+		edges:       nil,
+	}
+
+	report := ComputeHealthReport("test-cluster", data)
+	ranking := ComputeRiskRanking("test-cluster", data, report)
+
+	if len(ranking.TopFindings) != topFindingsLimit {
+		t.Errorf("expected findings capped at %d, got %d", topFindingsLimit, len(ranking.TopFindings))
+	}
+	if ranking.TopFindings[0].Score != 15.0 {
+		t.Errorf("expected the highest score (15.0) to survive the cap, got %v", ranking.TopFindings[0].Score)
+	}
+}
+
+func TestRiskRankingTopFindingsEmptyWhenNoRisks(t *testing.T) {
+	data := &mockClusterData{
+		namespaces: []string{"ns1"},
+		workloads: map[string][]WorkloadInfo{
+			"ns1": {
+				{Key: "Deployment/ns1/healthy", Kind: "Deployment", Namespace: "ns1", Replicas: 3, HasPDB: true, HasHPA: true, IsScalable: true},
+			},
+		},
+		criticality: map[string]CriticalityInfo{
+			"Deployment/ns1/healthy": {Score: 0, HasPDB: true, HasHPA: true, IsScalable: true},
+		},
+		edges: nil,
+	}
+
+	report := ComputeHealthReport("test-cluster", data)
+	ranking := ComputeRiskRanking("test-cluster", data, report)
+
+	if len(ranking.TopFindings) != 0 {
+		t.Errorf("expected no findings for a fully healthy workload, got %+v", ranking.TopFindings)
 	}
 }
 

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,16 @@ import (
 
 const debounceDelay = 2 * time.Second
 
+// defaultInitialSyncTimeout bounds the initial informer cache sync wait
+// in Start() (see ClusterGraphEngine.syncTimeout). Without this bound,
+// factory.WaitForCacheSync(ctx.Done()) blocks until the engine's full
+// lifecycle ctx is cancelled (Stop()), which never happens during
+// normal operation — a single resource kind that can never sync (most
+// commonly RBAC-forbidden) meant rebuild() never ran at all: the engine
+// served the empty placeholder snapshot forever, Status().Ready stayed
+// permanently false, with zero diagnostic signal anywhere about why.
+const defaultInitialSyncTimeout = 60 * time.Second
+
 // ClusterGraphEngine maintains a live dependency graph for a single cluster
 // using K8s informers, debounced rebuilds, and atomic snapshot swap.
 type ClusterGraphEngine struct {
@@ -28,12 +39,34 @@ type ClusterGraphEngine struct {
 	snapshot     atomic.Value // stores *GraphSnapshot
 	rebuildCount atomic.Int64
 	lastError    atomic.Value // stores string
+	// syncWarning is separate from lastError because lastError gets
+	// unconditionally overwritten on every rebuild() (to "" on success),
+	// including the routine debounced rebuilds markDirty() schedules for
+	// every informer Add/Update/Delete event — a kind that failed its
+	// INITIAL sync (see Start()) would have that fact silently erased
+	// within one debounce cycle (2s) if stored in lastError instead.
+	// Sticky for the life of the engine: a kind that couldn't sync at
+	// startup (almost always RBAC) won't start syncing later without an
+	// RBAC change, which needs a new engine instance anyway.
+	syncWarning atomic.Value // stores string
 
 	debounceMu sync.Mutex
 	dirtyTimer *time.Timer
 
 	factory informers.SharedInformerFactory
 	cancel  context.CancelFunc
+
+	// syncTimeout bounds the initial informer cache sync wait in Start().
+	// A per-engine field (not a shared package var) deliberately: tests
+	// construct their own ClusterGraphEngine and set this once, before
+	// calling Start(), which is race-free (plain write happens-before
+	// the goroutine Start() launches, via the function-call boundary) —
+	// a shared package-level var mutated by one test while an EARLIER
+	// test's still-running Start() goroutine (not joined when that
+	// test function returned) concurrently reads it is a real data
+	// race, caught by -race while adding the RBAC-visibility test this
+	// field replaces.
+	syncTimeout time.Duration
 
 	// onRebuild is called after every successful graph rebuild with the clusterID.
 	// Bug 2 fix: this allows active cache invalidation when K8s resources change,
@@ -45,9 +78,10 @@ type ClusterGraphEngine struct {
 // The snapshot is initialized to an empty GraphSnapshot so that Snapshot() never returns nil.
 func NewClusterGraphEngine(clusterID string, clientset kubernetes.Interface, log *slog.Logger) *ClusterGraphEngine {
 	e := &ClusterGraphEngine{
-		clusterID: clusterID,
-		clientset: clientset,
-		log:       log.With("component", "graph-engine", "cluster", clusterID),
+		clusterID:   clusterID,
+		clientset:   clientset,
+		log:         log.With("component", "graph-engine", "cluster", clusterID),
+		syncTimeout: defaultInitialSyncTimeout,
 	}
 	// Store an empty snapshot so Load() never returns nil.
 	// EnsureMaps() initializes ALL map fields to prevent nil-map panics.
@@ -78,6 +112,8 @@ func (e *ClusterGraphEngine) Start(ctx context.Context) {
 	_, _ = e.factory.Core().V1().Secrets().Informer().AddEventHandler(handler)
 	_, _ = e.factory.Core().V1().ServiceAccounts().Informer().AddEventHandler(handler)
 	_, _ = e.factory.Core().V1().PersistentVolumeClaims().Informer().AddEventHandler(handler)
+	_, _ = e.factory.Core().V1().PersistentVolumes().Informer().AddEventHandler(handler)
+	_, _ = e.factory.Core().V1().Nodes().Informer().AddEventHandler(handler)
 
 	// Apps
 	_, _ = e.factory.Apps().V1().Deployments().Informer().AddEventHandler(handler)
@@ -99,6 +135,9 @@ func (e *ClusterGraphEngine) Start(ctx context.Context) {
 	// Policy
 	_, _ = e.factory.Policy().V1().PodDisruptionBudgets().Informer().AddEventHandler(handler)
 
+	// Storage
+	_, _ = e.factory.Storage().V1().StorageClasses().Informer().AddEventHandler(handler)
+
 	// Start factory and wait for sync in a goroutine.
 	e.factory.Start(ctx.Done())
 
@@ -108,8 +147,10 @@ func (e *ClusterGraphEngine) Start(ctx context.Context) {
 				slog.Default().Error("panic in topology graph engine sync/rebuild goroutine", "error", r)
 			}
 		}()
-		e.log.Info("waiting for informer cache sync")
-		e.factory.WaitForCacheSync(ctx.Done())
+		e.log.Info("waiting for informer cache sync", "timeout", e.syncTimeout)
+		syncCtx, syncCancel := context.WithTimeout(ctx, e.syncTimeout)
+		synced := e.factory.WaitForCacheSync(syncCtx.Done())
+		syncCancel()
 
 		select {
 		case <-ctx.Done():
@@ -117,7 +158,26 @@ func (e *ClusterGraphEngine) Start(ctx context.Context) {
 		default:
 		}
 
-		e.log.Info("informer caches synced, triggering initial rebuild")
+		var unsynced []string
+		for t, ok := range synced {
+			if !ok {
+				unsynced = append(unsynced, t.String())
+			}
+		}
+		if len(unsynced) == 0 {
+			e.log.Info("informer caches synced, triggering initial rebuild")
+		} else {
+			e.log.Error("informer cache sync incomplete, proceeding with partial data", "unsynced", unsynced)
+		}
+
+		if len(unsynced) > 0 {
+			e.syncWarning.Store(fmt.Sprintf("degraded: %d resource kind(s) failed to sync within %s — check RBAC permissions: %v",
+				len(unsynced), e.syncTimeout, unsynced))
+		}
+
+		// Rebuild regardless — partial data with a clear, specific
+		// warning (above, surfaced via Status()) beats an indefinite
+		// silent hang.
 		e.rebuild()
 	}()
 }
@@ -253,6 +313,24 @@ func (e *ClusterGraphEngine) collectResources() *ClusterResources {
 		res.PVCs = append(res.PVCs, *pvc)
 	}
 
+	pvs, err := e.factory.Core().V1().PersistentVolumes().Lister().List(sel)
+	if err != nil {
+		e.log.Error("failed to list persistent volumes", "error", err)
+		return nil
+	}
+	for _, pv := range pvs {
+		res.PVs = append(res.PVs, *pv)
+	}
+
+	k8sNodes, err := e.factory.Core().V1().Nodes().Lister().List(sel)
+	if err != nil {
+		e.log.Error("failed to list nodes", "error", err)
+		return nil
+	}
+	for _, n := range k8sNodes {
+		res.K8sNodes = append(res.K8sNodes, *n)
+	}
+
 	// Apps
 	deployments, err := e.factory.Apps().V1().Deployments().Lister().List(sel)
 	if err != nil {
@@ -348,6 +426,16 @@ func (e *ClusterGraphEngine) collectResources() *ClusterResources {
 		res.PDBs = append(res.PDBs, *pdb)
 	}
 
+	// Storage
+	storageClasses, err := e.factory.Storage().V1().StorageClasses().Lister().List(sel)
+	if err != nil {
+		e.log.Error("failed to list storage classes", "error", err)
+		return nil
+	}
+	for _, sc := range storageClasses {
+		res.StorageClasses = append(res.StorageClasses, *sc)
+	}
+
 	return res
 }
 
@@ -373,11 +461,21 @@ func (e *ClusterGraphEngine) Status() models.GraphStatus {
 	snap := e.Snapshot()
 	status := snap.Status()
 	status.RebuildCount = e.rebuildCount.Load()
+
+	var lastErr, warning string
 	if errVal := e.lastError.Load(); errVal != nil {
-		if errStr, ok := errVal.(string); ok && errStr != "" {
-			status.Error = errStr
-		}
+		lastErr, _ = errVal.(string)
+	}
+	if warnVal := e.syncWarning.Load(); warnVal != nil {
+		warning, _ = warnVal.(string)
+	}
+	switch {
+	case lastErr != "" && warning != "":
+		status.Error = lastErr + "; " + warning
+	case lastErr != "":
+		status.Error = lastErr
+	case warning != "":
+		status.Error = warning
 	}
 	return status
 }
-

@@ -13,6 +13,19 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/validate"
 )
 
+// maxTailLines caps a user-supplied `tail` query param so a request can't
+// stream an unbounded amount of log history in one call.
+const maxTailLines = 10000
+
+// clampTailLines bounds a requested tail-line count to maxTailLines,
+// leaving 0 (unset) and anything already within range untouched.
+func clampTailLines(requested int64) int64 {
+	if requested > maxTailLines {
+		return maxTailLines
+	}
+	return requested
+}
+
 // GetPodLogs handles GET /clusters/{clusterId}/logs/{namespace}/{pod}
 // Streams pod logs from K8s API (container, tail, follow). B1.1.
 func (h *Handler) GetPodLogs(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +62,11 @@ func (h *Handler) GetPodLogs(w http.ResponseWriter, r *http.Request) {
 	if tailLines == 0 {
 		tailLines = 100
 	}
+	// Bounds an unbounded user-supplied `tail` (e.g. ?tail=99999999) from
+	// streaming a verbose container's entire log history in one request.
+	// Clamped, not rejected, so an over-large request still succeeds with
+	// a sane cap instead of erroring.
+	tailLines = clampTailLines(tailLines)
 
 	// getClientFromRequest returns client (from kubeconfig or stored cluster); stream logs with it
 	opts := &corev1.PodLogOptions{

@@ -186,5 +186,23 @@ fn main() {
                     tauri::async_runtime::block_on(brain.stop());
                 }
             }
+
+            // Reopen fires when macOS's NSApplicationDelegate gets
+            // applicationShouldHandleReopen — the dock-icon click used to
+            // reactivate a backgrounded app, which is exactly what happens
+            // after the system wakes from sleep. The window-close handler
+            // above hides (rather than closes) the main window, so without
+            // this arm there was NO code path that showed/focused it again
+            // via the dock: the app looked "open" (process alive, dock
+            // icon present) but the window never reappeared until the user
+            // quit and relaunched. Mirrors the tray click handler's
+            // show()+set_focus() in tray.rs.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
         });
 }

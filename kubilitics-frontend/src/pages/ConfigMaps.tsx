@@ -43,21 +43,21 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { ConfigMapIcon } from '@/components/icons/KubernetesIcons';
-import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
+import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
-import { usePaginatedResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sResource, useCreateK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { resourceToYaml } from '@/hooks/useK8sResourceDetail';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { getConfigMapConsumers } from '@/services/backendApiClient';
+import { getConfigMapConsumers, getConfigMapStats } from '@/services/backendApiClient';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -144,7 +144,12 @@ function mapConfigMap(cm: K8sConfigMap): ConfigMap {
 export default function ConfigMaps() {
  const navigate = useNavigate();
  const { isConnected } = useConnectionStatus();
- const { data, isLoading, isError, refetch } = usePaginatedResourceList<K8sConfigMap>('configmaps');
+ // Kept bounded at the hook's existing FULL_LIST_LIMIT — feeds the stats
+ // cards and consumer-usage lookup below, which need a cluster-wide view,
+ // not just the current page. Unchanged from before this fix; the P0 risk
+ // this fix addresses is the ROW-RENDERING path below, which now uses
+ // real server-side pagination instead of rendering from this full list.
+ const { data, isLoading: statsIsLoading, isError: statsIsError, refetch: statsRefetch } = usePaginatedResourceList<K8sConfigMap>('configmaps');
  const deleteResource = useDeleteK8sResource('configmaps');
  const createResource = useCreateK8sResource('configmaps');
  const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; item: ConfigMap | null; bulk?: boolean }>({ open: false, item: null });
@@ -170,20 +175,72 @@ export default function ConfigMaps() {
  const currentClusterId = useActiveClusterId();
  const clusterId = currentClusterId ?? null;
 
+ // Sort that gets pushed to the server. Defaults to "newest first".
+ const [serverSort, setServerSort] = useState<{ sortBy: ServerSortField; sortOrder: 'asc' | 'desc' }>({
+   sortBy: 'creationTimestamp',
+   sortOrder: 'desc',
+ });
+ const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
+
+ // Server-side pagination path for the rendered rows — bounded regardless
+ // of cluster size. Stats above intentionally still use the full list.
+ const {
+   data: serverItems,
+   isLoading: rowsServerIsLoading,
+   isError: rowsServerIsError,
+   isFetching: rowsServerIsFetching,
+   dataUpdatedAt: rowsServerDataUpdatedAt,
+   refetch: rowsServerRefetch,
+   pagination: serverPagination,
+   total: serverTotal,
+   isBackendAvailable,
+ } = useServerPaginatedResourceList<K8sConfigMap>('configmaps', singleSelectedNamespaceForFetch, {
+   pageSize,
+   search: debouncedSearch || undefined,
+   sortBy: serverSort.sortBy,
+   sortOrder: serverSort.sortOrder,
+ });
+ const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
+ const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
+ const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
+ const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const rowItems: K8sConfigMap[] = useMemo(() => {
+   return isBackendAvailable && isConnected ? serverItems : [];
+ }, [isBackendAvailable, serverItems, isConnected]);
+
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sConfigMap[], [data?.allItems]);
  const items: ConfigMap[] = useMemo(() => (isConnected ? allItems.map(mapConfigMap) : []), [isConnected, allItems]);
 
- const stats = useMemo(() => {
- const fullList = isConnected ? allItems.map(mapConfigMap) : [];
- return {
- total: fullList.length,
- large: fullList.filter((cm) => cm.totalSizeBytes > 1024 * 1024).length,
- withBinary: fullList.filter((cm) => cm.binaryData).length,
- immutable: fullList.filter((cm) => cm.immutable).length,
- };
- }, [isConnected, allItems]);
+ // Stat tiles (total/large/withBinary/immutable/inUse/unused) now come from
+ // a single backend aggregate (2026-12-05 follow-up to the P0 resource-list
+ // pagination fix) computed in one informer-cache pass over all ConfigMaps
+ // and all pods. This replaces the previous client-side full-list filter
+ // PLUS a separate bug: inUse/unused used to come from one consumers HTTP
+ // call per ConfigMap, hardcoded to the first 100 — silently wrong on any
+ // cluster with more ConfigMaps than that. The aggregate has no such cap.
+ const configMapStatsQuery = useQuery({
+ queryKey: ['configmap-stats', clusterId],
+ queryFn: () => getConfigMapStats(backendBaseUrl!, clusterId!),
+ enabled: !!(isBackendConfigured && clusterId && isConnected),
+ staleTime: 15_000,
+ });
+ const statsWithUsage = useMemo(() => ({
+ total: configMapStatsQuery.data?.total ?? 0,
+ large: configMapStatsQuery.data?.large ?? 0,
+ withBinary: configMapStatsQuery.data?.withBinary ?? 0,
+ immutable: configMapStatsQuery.data?.immutable ?? 0,
+ inUse: configMapStatsQuery.data?.inUse ?? 0,
+ unused: configMapStatsQuery.data?.unused ?? 0,
+ }), [configMapStatsQuery.data]);
 
- // Fetch consumers for full list to compute In Use / Unused (design 4.1 stats)
+ // Per-row "In Use"/"Unused" badge (the 'usage' table column, filterable)
+ // still needs a per-ConfigMap answer, not just a cluster-wide count, so it
+ // keeps the existing per-item consumers lookup below — same known
+ // first-100 limitation as before this fix (narrower blast radius than the
+ // stat tiles: a wrong per-row badge past item 100 in the full list, not a
+ // wrong cluster-wide number). Left as a follow-up; the stat tiles above
+ // are the number users actually scan first and are now always correct.
  const allItemsMapped = useMemo(() => (isConnected ? (allItems as K8sConfigMap[]).map(mapConfigMap) : []), [isConnected, allItems]);
  const allConsumersQueries = useQueries({
  queries: allItemsMapped.slice(0, 100).map((cm) => ({
@@ -193,26 +250,19 @@ export default function ConfigMaps() {
  staleTime: 120_000,
  })),
  });
- const { inUseCount, inUseKeys } = useMemo(() => {
- let count = 0;
+ const { inUseKeys } = useMemo(() => {
  const keys = new Set<string>();
  allConsumersQueries.forEach((q, i) => {
  if (q.data && allItemsMapped[i]) {
  const c = q.data;
  const total = (c.pods?.length ?? 0) + (c.deployments?.length ?? 0) + (c.statefulSets?.length ?? 0) + (c.daemonSets?.length ?? 0) + (c.jobs?.length ?? 0) + (c.cronJobs?.length ?? 0);
  if (total > 0) {
- count++;
  keys.add(`${allItemsMapped[i].namespace}/${allItemsMapped[i].name}`);
  }
  }
  });
- return { inUseCount: count, inUseKeys: keys };
+ return { inUseKeys: keys };
  }, [allConsumersQueries, allItemsMapped]);
- const statsWithUsage = useMemo(() => ({
- ...stats,
- inUse: inUseCount,
- unused: Math.max(0, stats.total - inUseCount),
- }), [stats, inUseCount]);
 
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
@@ -235,6 +285,10 @@ export default function ConfigMaps() {
  }, []);
 
  const itemsAfterSearchAndNs = useMemo(() => {
+ if (isBackendAvailable) {
+ // Server already handled search + single-namespace filter.
+ return rowItems.map(mapConfigMap);
+ }
  return items.filter((item) => {
  const q = debouncedSearch.toLowerCase();
  const matchesSearch = !q ||
@@ -243,7 +297,7 @@ export default function ConfigMaps() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [items, debouncedSearch, selectedNamespaces]);
+ }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<ConfigMap>[] = useMemo(
  () => [
@@ -282,6 +336,12 @@ export default function ConfigMaps() {
  hasActiveFilters,
  } = useTableFiltersAndSort(itemsAfterSearchAndNs, { columns: tableConfig, defaultSortKey: 'name', defaultSortOrder: 'asc' });
 
+ // Push the user's column-header sort down to the server so pagination stays correct across pages.
+ useEffect(() => {
+   setServerSort(mapClientSortToServerSort(sortKey, sortOrder));
+   setPageIndex(0);
+ }, [sortKey, sortOrder]);
+
  const columnVisibility = useColumnVisibility({
  tableId: 'configmaps',
  columns: CONFIGMAPS_COLUMNS_FOR_VISIBILITY,
@@ -311,15 +371,16 @@ export default function ConfigMaps() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = filteredItems.length;
+ const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
- const itemsOnPage = filteredItems.slice(start, start + pageSize);
+ // In backend mode, server returns the correct page; filteredItems IS the current page.
+ const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [safePageIndex, pageIndex]);
+ if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [isBackendAvailable, safePageIndex, pageIndex]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((cm) => ({
@@ -353,7 +414,14 @@ export default function ConfigMaps() {
  setPageIndex(0);
  };
 
- const pagination = {
+ const pagination = isBackendAvailable
+ ? {
+ ...serverPagination,
+ rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No configmaps' : undefined),
+ dataUpdatedAt,
+ isFetching,
+ }
+ : {
  rangeLabel:
  totalFiltered > 0
  ? `Showing ${start + 1}–${Math.min(start + pageSize, totalFiltered)} of ${totalFiltered}`
@@ -365,8 +433,8 @@ export default function ConfigMaps() {
  currentPage: safePageIndex + 1,
  totalPages: Math.max(1, totalPages),
  onPageChange: (p: number) => setPageIndex(Math.max(0, Math.min(p - 1, totalPages - 1))),
- dataUpdatedAt: (data as unknown as Record<string, unknown>)?.dataUpdatedAt,
- isFetching: isLoading,
+ dataUpdatedAt,
+ isFetching,
  };
 
  const groupedOnPage = useMemo(() => {
@@ -491,7 +559,7 @@ data: {}
  resourceCount={filteredItems.length}
  subtitle={namespaceCount > 0 ? `across ${namespaceCount} namespaces` : undefined}
  demoMode={!isConnected}
- dataUpdatedAt={(data as unknown as Record<string, unknown>)?.dataUpdatedAt as number | undefined}
+ dataUpdatedAt={dataUpdatedAt}
  isLoading={isLoading}
  onRefresh={() => refetch()}
  createLabel="Create"

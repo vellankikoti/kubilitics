@@ -113,7 +113,12 @@ func TestSPOFRule_DetectsCorrectFindings(t *testing.T) {
 
 	// api-gateway: 1 replica, no HPA, fanIn=6 -> should be detected as high severity
 	// redis: 1 replica, no HPA, fanIn=3 -> should be detected as medium severity
-	require.Len(t, findings, 2, "expected 2 SPOF findings (api-gateway and redis)")
+	// payment-svc: 3 replicas, no HPA, fanIn=4 -> Feature 3's cascade-
+	// consistent capacity rule: losing 1 of 3 replicas with no HPA gives
+	// loadFactor 1.5 > the 1.2 overload threshold, so this is now a real
+	// capacity SPOF too (previously missed entirely by the old
+	// "replicas<=1" rule) -> medium severity (fanIn=4 is >2 but not >5).
+	require.Len(t, findings, 3, "expected 3 SPOF findings (api-gateway, redis, and payment-svc)")
 
 	findingMap := make(map[string]Finding)
 	for _, f := range findings {
@@ -132,12 +137,29 @@ func TestSPOFRule_DetectsCorrectFindings(t *testing.T) {
 	assert.Equal(t, "medium", redis.Severity, "redis has fanIn=3, should be medium")
 	assert.Equal(t, "scale", redis.ActionType)
 	assert.Equal(t, "StatefulSet", redis.TargetKind)
+
+	payment, ok := findingMap["payment-svc"]
+	require.True(t, ok, "expected payment-svc finding under the cascade-consistent capacity rule")
+	assert.Equal(t, "medium", payment.Severity, "payment-svc has fanIn=4, should be medium")
+	assert.Equal(t, "scale", payment.ActionType)
+	assert.Equal(t, "Deployment", payment.TargetKind)
 }
 
 func TestSPOFRule_IgnoresHPAProtected(t *testing.T) {
 	snap := testSnapshot()
-	// Give api-gateway an HPA
+	// Give api-gateway an HPA WITH real headroom and a second replica.
+	// Feature 3's cascade-consistent capacity rule treats losing your
+	// ONLY replica as unconditionally zero surviving capacity regardless
+	// of HPA (an autoscaler can't prevent the outage window from losing
+	// the one replica that currently exists, only help recovery
+	// afterward — same reasoning documented in graph/spof_test.go) — so
+	// HPA alone at replicas=1 no longer means "protected," matching the
+	// more rigorous model. HPA headroom becomes meaningful once there's
+	// at least a second replica to survive on while it reacts.
+	snap.EnsureMaps() // NodeMaxReplicas isn't set by testSnapshot()'s literal
+	snap.NodeReplicas["Deployment/prod/api-gateway"] = 2
 	snap.NodeHasHPA["Deployment/prod/api-gateway"] = true
+	snap.NodeMaxReplicas["Deployment/prod/api-gateway"] = 10
 
 	rule := &SPOFRule{}
 	findings := rule.Detect(snap)
@@ -146,11 +168,21 @@ func TestSPOFRule_IgnoresHPAProtected(t *testing.T) {
 	for _, f := range findings {
 		findingNames[f.TargetName] = true
 	}
-	assert.False(t, findingNames["api-gateway"], "api-gateway with HPA should not be flagged")
+	assert.False(t, findingNames["api-gateway"], "api-gateway with a second replica and real HPA headroom should not be flagged")
 }
 
 func TestSPOFRule_IgnoresMultiReplica(t *testing.T) {
 	snap := testSnapshot()
+	// Feature 3's cascade-consistent capacity rule: 3 replicas with no
+	// HPA is STILL a capacity SPOF (loadFactor 1.5 > the 1.2 overload
+	// threshold cascade.go and spof.go share) — real protection from
+	// replica count alone needs enough replicas that losing one stays
+	// under that threshold (10/9 ≈ 1.11). This test's point is that
+	// genuine redundancy protects; 3 was never actually enough under the
+	// cascade-consistent model, so the fixture is updated to a count that
+	// demonstrates real protection instead.
+	snap.NodeReplicas["Deployment/prod/payment-svc"] = 10
+
 	rule := &SPOFRule{}
 	findings := rule.Detect(snap)
 
@@ -158,7 +190,7 @@ func TestSPOFRule_IgnoresMultiReplica(t *testing.T) {
 	for _, f := range findings {
 		findingNames[f.TargetName] = true
 	}
-	assert.False(t, findingNames["payment-svc"], "payment-svc with 3 replicas should not be flagged")
+	assert.False(t, findingNames["payment-svc"], "payment-svc with 10 replicas should not be flagged")
 }
 
 // --- Missing PDB Rule ---

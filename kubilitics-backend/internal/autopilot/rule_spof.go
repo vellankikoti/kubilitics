@@ -18,29 +18,31 @@ func (r *SPOFRule) Severity() string    { return "high" }
 func (r *SPOFRule) Detect(snapshot *graph.GraphSnapshot) []Finding {
 	var findings []Finding
 
-	for key, replicas := range snapshot.NodeReplicas {
-		// Only flag single-replica workloads without autoscaling
-		if replicas > 1 {
+	for key, ref := range snapshot.Nodes {
+		// Canonical SPOF gate (see internal/graph/spof.go): replicas<=1, no
+		// HPA, has dependents, never a DaemonSet. This rule used to also
+		// allow DaemonSets through its own kind switch — a single-replica
+		// DaemonSet isn't a real SPOF (every node runs its own pod), so
+		// that was a false positive the canonical rule now prevents.
+		if !snapshot.IsSPOF(key) {
 			continue
 		}
-		if snapshot.NodeHasHPA[key] {
-			continue
-		}
-
-		ref, ok := snapshot.Nodes[key]
-		if !ok {
-			continue
-		}
-
-		// Only consider workload types
+		// Only Deployment/StatefulSet/DaemonSet are workload types this
+		// rule proposes a replica-count patch for (Service/Job/CronJob
+		// etc. can also satisfy IsSPOF but don't take a `replicas` patch
+		// the same way).
 		switch ref.Kind {
-		case "Deployment", "StatefulSet", "DaemonSet":
+		case "Deployment", "StatefulSet":
 			// eligible
 		default:
 			continue
 		}
 
-		// Count fan-in (reverse dependencies)
+		replicas := snapshot.NodeReplicas[key]
+
+		// fan-in is a severity *gate* on top of the canonical SPOF
+		// definition, not part of the SPOF definition itself — this rule
+		// intentionally only nags about SPOFs with meaningful fan-in.
 		fanIn := len(snapshot.Reverse[key])
 		if fanIn <= 2 {
 			continue

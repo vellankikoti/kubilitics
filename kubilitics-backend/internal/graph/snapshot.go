@@ -28,12 +28,32 @@ type GraphSnapshot struct {
 	Reverse map[string]map[string]bool    // target -> sources (what depends on me)
 	Edges   []models.BlastDependencyEdge
 
-	NodeScores   map[string]float64           // pre-computed criticality scores
-	NodeRisks    map[string][]models.RiskIndicator
-	NodeReplicas map[string]int
-	NodeHasHPA   map[string]bool
-	NodeHasPDB   map[string]bool
-	NodeIngress  map[string][]string // refKey -> ingress hosts
+	NodeScores      map[string]float64 // pre-computed criticality scores
+	NodeRisks       map[string][]models.RiskIndicator
+	NodeReplicas    map[string]int
+	NodeHasHPA      map[string]bool
+	NodeHasPDB      map[string]bool
+	NodeIngress     map[string][]string // refKey -> ingress hosts
+	// NodeBetweenness holds each node's Brandes'-algorithm betweenness
+	// centrality (see betweenness.go), normalized to [0,1]. Computed once
+	// per BuildSnapshot call and used as the structural-exposure signal
+	// when no OTel trace data is available — replaces the dead PageRank
+	// machinery this session's scoring-consolidation work orphaned.
+	NodeBetweenness map[string]float64
+	// NodeMaxReplicas is the capacity ceiling cascade.go's load-
+	// redistribution model checks against: the HPA's MaxReplicas when one
+	// targets this workload, otherwise equal to its current replica count
+	// (no autoscaler means no headroom — the honest worst case, not an
+	// optimistic default).
+	NodeMaxReplicas map[string]int32
+	// NodeArticulationPoint holds, per node, whether it's a graph
+	// articulation point (Tarjan's algorithm — see articulation.go): a
+	// cut vertex whose removal disconnects the dependency graph. This is
+	// the topological-SPOF signal IsSPOF (spof.go) combines with the
+	// capacity-based check — a resource can be a genuine single point of
+	// failure through having no alternate path at all, independent of
+	// replica count.
+	NodeArticulationPoint map[string]bool
 
 	PodNodes         map[string]string                  // podKey -> nodeName (from pod.Spec.NodeName)
 	PodOwners        map[string]string                  // podKey -> owning workload key (resolved through RS)
@@ -89,6 +109,15 @@ func (s *GraphSnapshot) EnsureMaps() {
 	}
 	if s.NodeIngress == nil {
 		s.NodeIngress = make(map[string][]string)
+	}
+	if s.NodeBetweenness == nil {
+		s.NodeBetweenness = make(map[string]float64)
+	}
+	if s.NodeMaxReplicas == nil {
+		s.NodeMaxReplicas = make(map[string]int32)
+	}
+	if s.NodeArticulationPoint == nil {
+		s.NodeArticulationPoint = make(map[string]bool)
 	}
 	if s.Namespaces == nil {
 		s.Namespaces = make(map[string]bool)
@@ -281,6 +310,9 @@ func (s *GraphSnapshot) computeNamespaceDeletion(target models.ResourceRef) (*mo
 	affectedNS := make(map[string]bool)
 	var allWaves []models.BlastWave
 	var allRemediations []models.Remediation
+	var allRiskIndicators []models.RiskIndicator
+	var allDependencyChain []models.BlastDependencyEdge
+	seenEdges := make(map[string]bool)
 
 	workloadCount := 0
 	for key, ref := range s.Nodes {
@@ -309,6 +341,17 @@ func (s *GraphSnapshot) computeNamespaceDeletion(target models.ResourceRef) (*mo
 		}
 		allWaves = append(allWaves, result.Waves...)
 		allRemediations = append(allRemediations, result.Remediations...)
+		allRiskIndicators = append(allRiskIndicators, result.RiskIndicators...)
+		// Dedup dependency-chain edges: every workload in the namespace
+		// reruns a full single-resource blast, so the same cross-workload
+		// edge can legitimately show up in more than one result.
+		for _, e := range result.DependencyChain {
+			edgeKey := refKey(e.Source) + "->" + refKey(e.Target)
+			if !seenEdges[edgeKey] {
+				seenEdges[edgeKey] = true
+				allDependencyChain = append(allDependencyChain, e)
+			}
+		}
 	}
 
 	// Cap at 100
@@ -322,7 +365,7 @@ func (s *GraphSnapshot) computeNamespaceDeletion(target models.ResourceRef) (*mo
 	return &models.BlastRadiusResult{
 		TargetResource:     target,
 		CriticalityScore:   totalScore,
-		CriticalityLevel:   criticalityLevelV2(totalScore),
+		CriticalityLevel:   CriticalityLevel(totalScore),
 		BlastRadiusPercent: 100.0, // namespace deletion affects everything in it
 		FailureMode:        FailureModeNamespaceDeletion,
 		TotalAffected:      allAffected,
@@ -330,8 +373,8 @@ func (s *GraphSnapshot) computeNamespaceDeletion(target models.ResourceRef) (*mo
 		ConfidenceScore:    confidenceScore,
 		ConfidenceNote:     confidenceNote,
 		Waves:              ensureSlice(allWaves),
-		DependencyChain:    []models.BlastDependencyEdge{},
-		RiskIndicators:     []models.RiskIndicator{},
+		DependencyChain:    ensureEdgeSlice(allDependencyChain),
+		RiskIndicators:     ensureRiskSlice(allRiskIndicators),
 		Remediations:       ensureRemediationSlice(allRemediations),
 		GraphNodeCount:     len(s.Nodes),
 		GraphEdgeCount:     len(s.Edges),
@@ -351,10 +394,15 @@ func (s *GraphSnapshot) computeNodeDrain(target models.ResourceRef) (*models.Bla
 		}
 	}
 
-	// Build waves from affected workloads
+	// Build waves from affected workloads. resolvePodOwnerKey handles the
+	// refKey vs "namespace/name" key-format mismatch — a direct
+	// s.PodOwners[podKey] lookup here (podKey is refKey-format, from
+	// cr.LostPods) silently missed on every pod before this existed, a
+	// real pre-existing bug: node-drain never actually identified any
+	// affected workload in production.
 	affectedWorkloads := make(map[string]bool)
 	for podKey := range cr.LostPods {
-		if ownerKey, ok := s.PodOwners[podKey]; ok {
+		if ownerKey, ok := s.resolvePodOwnerKey(podKey); ok {
 			affectedWorkloads[ownerKey] = true
 		}
 	}
@@ -376,9 +424,51 @@ func (s *GraphSnapshot) computeNodeDrain(target models.ResourceRef) (*models.Bla
 		waves = append(waves, wave)
 	}
 
-	// Compute criticality: use blast radius percent as a heuristic proxy
-	criticalityScore := cr.BlastRadiusPct
-	criticalityLevel := criticalityLevelV2(criticalityScore)
+	// Criticality: sum of the canonical per-resource ScoreNode score across
+	// every workload actually losing pods on this node, capped at 100 —
+	// the same aggregation pattern computeNamespaceDeletion uses. This
+	// used to substitute cr.BlastRadiusPct (a single blast-radius
+	// percentage) as a stand-in "criticality score", which wasn't
+	// comparable to the real 4-factor score the other two failure modes
+	// report for the same metric name.
+	var criticalityScore float64
+	var riskIndicators []models.RiskIndicator
+	for wKey := range affectedWorkloads {
+		score, risks := s.ScoreNode(wKey)
+		criticalityScore += score
+		riskIndicators = append(riskIndicators, risks...)
+	}
+	if criticalityScore > 100.0 {
+		criticalityScore = 100.0
+	}
+	criticalityLevel := CriticalityLevel(criticalityScore)
+
+	// Dependency chain: edges where both endpoints are an affected workload,
+	// one of its lost pods, or something that depends on an affected
+	// workload (walked via s.Reverse, same adjacency
+	// computeSingleResourceBlast's own "allRelevant" uses via
+	// bfsWalkWithDepth) — without this reverse walk, a dependent like a
+	// Service that points at the drained workload would never show up,
+	// since ownership (PodOwners) and graph adjacency (Forward/Reverse)
+	// are two different relations in this snapshot.
+	allRelevant := make(map[string]bool, len(affectedWorkloads)+len(cr.LostPods))
+	for wKey := range affectedWorkloads {
+		allRelevant[wKey] = true
+		for depKey := range bfsWalk(s.Reverse, wKey) {
+			allRelevant[depKey] = true
+		}
+	}
+	for podKey := range cr.LostPods {
+		allRelevant[podKey] = true
+	}
+	var chain []models.BlastDependencyEdge
+	for _, e := range s.Edges {
+		if allRelevant[refKey(e.Source)] && allRelevant[refKey(e.Target)] {
+			chain = append(chain, e)
+		}
+	}
+
+	cascade := SimulateCascade(s, target, FailureModeNodeDrain)
 
 	return &models.BlastRadiusResult{
 		TargetResource:     target,
@@ -397,8 +487,9 @@ func (s *GraphSnapshot) computeNodeDrain(target models.ResourceRef) (*models.Bla
 		ConfidenceScore:    cr.ConfidenceScore,
 		ConfidenceNote:     cr.ConfidenceNote,
 		Waves:              ensureSlice(waves),
-		DependencyChain:    []models.BlastDependencyEdge{},
-		RiskIndicators:     []models.RiskIndicator{},
+		DependencyChain:    ensureEdgeSlice(chain),
+		RiskIndicators:     ensureRiskSlice(riskIndicators),
+		Cascade:            cascade,
 		Remediations:       []models.Remediation{},
 		IngressHosts:       []string{},
 		GraphNodeCount:     len(s.Nodes),
@@ -426,9 +517,21 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 	fanIn := len(s.Reverse[key])
 	fanOut := len(s.Forward[key])
 
-	// Resolve Pod metadata up to owning workload
-	if target.Kind == "Pod" && replicas == 0 {
-		if ownerKey, ok := s.PodOwners[key]; ok {
+	// Resolve Pod metadata up to owning workload. s.PodOwners is keyed by
+	// "namespace/name", not the refKey format `key` is — a direct
+	// s.PodOwners[key] lookup here silently missed on every pod before
+	// resolvePodOwnerKey existed (a real, pre-existing bug, confirmed live
+	// against a kind cluster: this path never actually resolved owner
+	// replicas/HPA/PDB for a Pod target).
+	ownerKey, hasOwner := s.resolvePodOwnerKey(key)
+	excludeKind := target.Kind
+	if target.Kind == "Pod" {
+		if hasOwner {
+			if owner, ok := s.Nodes[ownerKey]; ok {
+				excludeKind = owner.Kind
+			}
+		}
+		if replicas == 0 && hasOwner {
 			if r := s.NodeReplicas[ownerKey]; r > 0 {
 				replicas = r
 			}
@@ -452,7 +555,7 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 		hasPVC = true // StatefulSets typically have PVCs
 	}
 
-	hasController := target.Kind != "Pod" || s.PodOwners[key] != ""
+	hasController := target.Kind != "Pod" || hasOwner
 
 	// --- Compute Sub-Scores ---
 	resilienceDetail := computeResilience(ResilienceInput{
@@ -509,6 +612,7 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 		ConsumerCount:       consumerCount,
 		CrossNsCount:        crossNsCount,
 		K8sFanIn:            fanIn,
+		Betweenness:         s.NodeBetweenness[key],
 		TraceDataAvailable:  traceAvailable,
 		IsCriticalSystem:    isCriticalSystem,
 		TotalCallsToTarget:  totalCallsToTarget,
@@ -537,10 +641,19 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 	}
 
 	criticality := computeOverallCriticality(subScores)
-	level := criticalityLevelV2(criticality)
+	level := CriticalityLevel(criticality)
 
-	// SPOF — DaemonSets run on every node, so they're never truly SPOF
-	isSPOF := replicas <= 1 && !hasHPA && fanIn > 0 && target.Kind != "DaemonSet"
+	// SPOF, using the canonical rule with this function's own Pod-owner-
+	// resolved replicas/hasHPA/excludeKind (lines above) rather than a bare
+	// Pod node's meaningless NodeReplicas/NodeHasHPA snapshot entries or
+	// its own "Pod" kind (which never matches the DaemonSet exclusion even
+	// when the pod's owner is a DaemonSet) — see isSPOFFromSignals' doc
+	// comment in spof.go.
+	// Combine both conditions, same as the canonical IsSPOF method (not
+	// calling it directly since this function already has the
+	// Pod-owner-resolved replicas/hasHPA/excludeKind in scope and
+	// s.IsSPOF would have to re-derive them).
+	isSPOF := s.NodeArticulationPoint[key] || isSPOFFromSignals(excludeKind, replicas, hasHPA, s.NodeMaxReplicas[key], fanIn)
 
 	// --- Backward compat: waves and dependency chain for topology rendering ---
 	affectedDepths := bfsWalkWithDepth(s.Reverse, key)
@@ -603,6 +716,13 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 	isDataStore := target.Kind == "StatefulSet"
 	remediations := ComputeRemediations(isSPOF, hasPDB, hasHPA, replicas, fanIn, crossNsCount, isDataStore)
 
+	// Cascade simulation (see cascade.go) — meaningful for pod-crash and
+	// workload-deletion, where "lost capacity" is a coherent concept;
+	// skipped for namespace-deletion (computeNamespaceDeletion doesn't
+	// call this function at all) where everything in scope is gone
+	// regardless of capacity math.
+	cascade := SimulateCascade(s, target, failureMode)
+
 	result := &models.BlastRadiusResult{
 		TargetResource:     target,
 		FailureMode:        failureMode,
@@ -643,6 +763,7 @@ func (s *GraphSnapshot) computeSingleResourceBlast(target models.ResourceRef, fa
 		Waves:           ensureSlice(waves),
 		DependencyChain: ensureEdgeSlice(chain),
 		RiskIndicators:  ensureRiskSlice(s.NodeRisks[key]),
+		Cascade:         cascade,
 
 		GraphNodeCount:   len(s.Nodes),
 		GraphEdgeCount:   len(s.Edges),
@@ -692,23 +813,6 @@ func ensureRemediationSlice(r []models.Remediation) []models.Remediation {
 	return r
 }
 
-// criticalityLevel maps a numeric score (0-100) to a human-readable level.
-// Recalibrated thresholds: LOW < 20, MEDIUM 20-45, HIGH 45-70, CRITICAL > 70.
-//
-//nolint:unused // referenced only by snapshot_test.go; kept as the canonical
-// graph-package threshold table — spof/intelligence has its own copy.
-func criticalityLevel(score float64) string {
-	switch {
-	case score > 70:
-		return "critical"
-	case score >= 45:
-		return "high"
-	case score >= 20:
-		return "medium"
-	default:
-		return "low"
-	}
-}
 
 // reachableSubgraphSize computes the total number of nodes reachable from startKey
 // via both forward and reverse edges (i.e., the connected component accessible from
@@ -775,24 +879,21 @@ func (s *GraphSnapshot) GetSummary(limit int) []models.BlastRadiusSummaryEntry {
 			nsSet[s.Nodes[aKey].Namespace] = true
 		}
 
-		// Blast radius percent: use reachable subgraph as denominator
-		var blastPct float64
-		subgraphSize := reachableSubgraphSize(s.Forward, s.Reverse, e.key)
-		if subgraphSize > 0 {
-			blastPct = float64(len(affected)) / float64(subgraphSize) * 100.0
-		}
-
-		replicas := s.NodeReplicas[e.key]
-		hasHPA := s.NodeHasHPA[e.key]
-		isSPOF := replicas <= 1 && !hasHPA && fanIn > 0
+		// Blast radius percent: same cheap BFS-ratio approximation used for
+		// NodeScores at build time — see approxBlastRadiusPercent's doc
+		// comment in scoring_v2.go. Equivalent to this file's previous
+		// inline version (both bfsWalk and reachableSubgraphSize already
+		// exclude the start node), now shared with the per-node scoring
+		// path instead of duplicated.
+		blastPct := approxBlastRadiusPercent(s.Forward, s.Reverse, e.key)
 
 		result = append(result, models.BlastRadiusSummaryEntry{
 			Resource:           ref,
 			CriticalityScore:   e.score,
-			CriticalityLevel:   criticalityLevelV2(e.score),
+			CriticalityLevel:   CriticalityLevel(e.score),
 			BlastRadiusPercent: blastPct,
 			FanIn:              fanIn,
-			IsSPOF:             isSPOF,
+			IsSPOF:             s.IsSPOF(e.key),
 			AffectedNamespaces: len(nsSet),
 		})
 	}

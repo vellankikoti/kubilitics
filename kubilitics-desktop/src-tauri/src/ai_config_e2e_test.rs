@@ -23,8 +23,17 @@ fn scoped_config_dir() -> tempfile::TempDir {
     tmp
 }
 
+// `process_home_env_guard` is shared with secure_store.rs's tests — both
+// mutate the process-global HOME/XDG_CONFIG_HOME env vars that
+// dirs::config_dir() reads, so they must serialize against EACH OTHER,
+// not just within their own module. Two different lock names here used
+// to let these two groups interleave, causing a real, observed CI
+// failure: one test's save() landed in its temp dir, then another
+// thread's test swapped HOME out from under it before load() ran,
+// losing the key. Found by reading serial_test's actual semantics
+// (per-lock-name serialization only), not assumed.
 #[tokio::test]
-#[serial_test::serial(ai_config_global_state)]
+#[serial_test::serial(process_home_env_guard)]
 async fn e2e_save_restart_load_roundtrip_preserves_keychain() {
     let _tmp = scoped_config_dir();
 
@@ -55,7 +64,7 @@ async fn e2e_save_restart_load_roundtrip_preserves_keychain() {
 }
 
 #[tokio::test]
-#[serial_test::serial(ai_config_global_state)]
+#[serial_test::serial(process_home_env_guard)]
 async fn e2e_test_llm_connection_sends_stored_key_as_bearer() {
     let _tmp = scoped_config_dir();
 

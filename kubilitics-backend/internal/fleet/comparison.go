@@ -193,10 +193,8 @@ func findStructuralDiffs(snapA, snapB *graph.GraphSnapshot) []StructuralDiff {
 		hpaB := snapB.NodeHasHPA[refKeyB]
 		pdbA := snapA.NodeHasPDB[refKeyA]
 		pdbB := snapB.NodeHasPDB[refKeyB]
-		fanInA := len(snapA.Reverse[refKeyA])
-		fanInB := len(snapB.Reverse[refKeyB])
-		spofA := replicasA <= 1 && !hpaA && fanInA > 0
-		spofB := replicasB <= 1 && !hpaB && fanInB > 0
+		spofA := snapA.IsSPOF(refKeyA)
+		spofB := snapB.IsSPOF(refKeyB)
 
 		// Different replica count
 		if replicasA != replicasB {

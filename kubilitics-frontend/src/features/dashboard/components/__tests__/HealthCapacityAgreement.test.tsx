@@ -31,8 +31,8 @@ vi.mock('@/hooks/useHealthScore', () => ({
     details: [], insight: '', isLoading: false, isError: false,
   }),
 }));
-vi.mock('@/hooks/useConnectionStatus', () => ({
-  useConnectionStatus: () => ({ isConnected: false }),
+vi.mock('@/hooks/useClusterSummary', () => ({
+  useClusterSummary: () => ({ data: undefined }),
 }));
 vi.mock('@/hooks/useClusterUtilization', () => ({
   useClusterUtilization: () => ({ utilization: { metricsAvailable: false, cpuTotalMillicores: 0 } }),

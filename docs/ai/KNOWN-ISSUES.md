@@ -5,6 +5,20 @@ these again.
 
 ## Deferred — needs its own task, not a quick fix
 
+### node-drain failure mode has no REST endpoint
+`computeNodeDrain` (`internal/graph/snapshot.go`) is fully implemented and
+tested at the graph-package level (including the cascade simulation —
+see below), but no REST route constructs a Node `ResourceRef` and calls
+it with `FailureModeNodeDrain`. `GetBlastRadius`'s route
+(`/clusters/{clusterId}/blast-radius/{namespace}/{kind}/{name}`) requires
+a non-empty `namespace` path segment, which a cluster-scoped `Node`
+resource doesn't have — confirmed live (2026-10-24) by attempting to hit
+it against a real kind cluster. Found while live-verifying the Blast
+Radius cascade-modeling upgrade; not fixed as part of that work since it's
+a separate, pre-existing routing gap, not a cascade-logic bug. Needs a
+dedicated route (e.g. `/clusters/{clusterId}/blast-radius/node/{name}`)
+or a namespace-optional variant of the existing one.
+
 ### Informer-cache coverage gap — CLOSED
 Backend informer cache (`resourceKindToStoreKey` in `informer.go`) tracked
 27 resource kinds; Headlamp's comparable cache-invalidation allowlist
@@ -148,6 +162,535 @@ at the next upstream release of the relevant tool.
   not a bug.
 
 ## Fixed, for reference (don't re-investigate)
+
+
+- **Criticality scoring: FMEA-style RPN combination replaces ad-hoc
+  additive blend (2026-10-26).** The intelligence-layer review found
+  `computeOverallCriticality`'s combination of the four sub-scores
+  (resilience/exposure/recovery/impact) was a hand-picked weighted-
+  additive blend with an unexplained `max()` between two terms —
+  reasonable-looking, but not grounded in any named methodology, and
+  structurally prone to letting a catastrophic score in one dimension
+  get diluted by decent scores in others. Replaced with FMEA's Risk
+  Priority Number (IEC 60812 / SAE J1739 / AIAG-VDA — the standard
+  reliability-engineering method for combining severity/probability/
+  detectability): `Occurrence=(100-Resilience)/100`,
+  `Detection=(100-Recovery)/100`, `Severity=(Impact*0.6+Exposure*0.4)/100`,
+  aggregated via geometric mean (`cbrt(Severity*Occurrence*Detection)*100`
+  — not the raw product, which compresses too fast; the geometric mean is
+  itself a recognized composite-index technique, same reasoning behind
+  the UN Human Development Index methodology). `CriticalityLevel`
+  thresholds (20/45/70) kept unchanged, verified to still fit.
+  **Real bug found and fixed via live verification, not just unit
+  tests**: `computeResilience`'s "Pod" case only ever checked
+  `HasController`, ignoring the Replicas/HasHPA/HasPDB fields entirely —
+  even though those are already resolved up to the owning workload by the
+  caller. Every controlled Pod scored a flat 100 resilience regardless of
+  its owner's real posture. Survivable under the old additive model
+  (resilience capped at a 25% weight); fatal under RPN's multiplicative
+  combination — a real coredns Pod (2 replicas, no HPA/PDB) scored
+  criticality **0 ("low")** despite the new cascade engine correctly
+  showing it takes down the `kube-dns` Service, because
+  Resilience=100 → Occurrence=0 zeroed the whole product. Fixed by
+  applying the same Deployment/StatefulSet scoring to a controlled Pod
+  (the inputs now mean the same thing); re-verified live, score corrected
+  to 21.28/"medium", consistent with the cascade finding. Regression
+  test: `TestComputeResilience_ControlledPodReflectsOwnerPosture`.
+  Sanity-checked against two other real resources with genuinely zero
+  dependents (`smoke-test`, `local-path-provisioner`) — both correctly
+  score 0/"low" since Severity=0 legitimately dominates when nothing
+  actually depends on the resource, confirming the model isn't just
+  inflated across the board.
+
+- **Risk Ranking: worst-case-dominated namespace score + resource-level
+  Risk Register replaces two divergent formulas (2026-10-26).** The
+  intelligence-layer review found Risk Ranking had two separate
+  problems, in two separate implementations that predated Features 1-3
+  entirely (written 2026-10-23):
+  - `health.ComputeRiskRanking` computed a namespace's risk as
+    `100 - healthScore`, where `healthScore` is a linear weighted
+    average of 6 presence/absence components. A namespace with 20
+    workloads where 1 is a severe SPOF scored `spof_density = 19/20 =
+    0.95` — the SPOF barely dented the blended score. The exact dilution
+    bug Feature 2 already fixed at the node level (additive blend → FMEA
+    RPN geometric mean), never carried up to the namespace level.
+  - `reports.buildRiskSection` was a SECOND, entirely independent
+    formula (`avgCriticalityScore + 5.0*spofCount`, capped at 100) that
+    could and did disagree with the first for the same cluster — the
+    same "two sources of truth drift apart" bug class as the earlier
+    Fleet/sidebar cluster-list inconsistency fix.
+  Fixed by: (1) `ComputeRiskRanking` now takes the **max** RPN
+  criticality score (`CriticalityInfo.Score`, Feature 2's `NodeScores`)
+  across a namespace's workloads instead of inverting the averaged
+  health score — "worst case dominates," the same principle Feature 2
+  applied, now one level up; the 6-component `NamespaceHealth` engine
+  itself is untouched, only `RiskScore`'s derivation changed. (2) Added
+  `RiskRanking.TopFindings []RankedFinding` — a cluster-wide, top-10,
+  resource-identified Risk Register (not just namespace buckets), built
+  from the same `CriticalityInfo` data already flowing through the
+  `ClusterData` interface, with `Reasons` derived from the same
+  SPOF/PDB/HPA signals `detectRisks` already checks. (3)
+  `reports.buildRiskSection`'s divergent formula was deleted outright
+  and replaced with a thin mapper over the now-canonical
+  `health.ComputeRiskRanking` — eliminating the second formula instead
+  of aligning it, since it would only drift again. `GenerateReport` now
+  computes the health report once, shared by both the risk section and
+  the executive summary, instead of twice.
+  Live-verified against a real kind cluster: `kube-system` (home of the
+  Feature-3-flagged `coredns` SPOF) now correctly ranks highest
+  (risk_score 18.49, matching `coredns`'s own RPN score exactly) with a
+  `TopFindings` entry naming `coredns` and its SPOF/no-PDB/no-HPA
+  reasons; the resilience report's `risk_ranking` section now returns
+  the identical numbers as the dedicated `/risk-ranking` endpoint for
+  the same cluster — the divergence is gone.
+  This closes the four-feature intelligence-layer upgrade program
+  (Blast Radius cascade modeling, Criticality Scoring RPN, SPOF
+  Detection articulation points, Risk Ranking).
+
+- **Intelligence Phase 0 P1 follow-up #5 — health-naming disambiguation,
+  and a new third "health" duplicate flagged (2026-11-11).** The Phase
+  0 audit's last P1 item: `internal/healthscore` (live operational
+  health — crash-loops/OOM/node-ready, "is anything broken right now")
+  and `internal/intelligence/health` (structural resilience posture —
+  SPOF density/PDB/HPA coverage, "how well-architected is this
+  namespace") are two genuinely different, correctly-separate
+  computations (confirmed: no formula secretly blends them) both
+  surfaced to users as "cluster health" with zero disambiguation — a
+  naming/documentation problem, not a code-merge candidate, per the
+  audit's own conclusion. Fixed with the audit's recommended
+  low-risk option: added clear, cross-referencing package doc comments
+  to both packages stating what each measures and explicitly pointing
+  to the other; renamed the unexported, single-call-site
+  `computeClusterHealth` (`internal/api/rest/handler.go`) to
+  `computeLiveOperationalHealth` for local clarity where both concepts
+  live in the same file. No API/route/frontend changes — deliberately
+  out of scope, since the existing JSON contract (`HealthStatus`/
+  `HealthReason` on `ClusterSummary`, `/clusters/{id}/health`) is a
+  breaking-change risk for a naming issue, not a functional one.
+  **New finding surfaced while confirming no stale references
+  remained**: a **third**, previously undiscovered duplicate —
+  `internal/service/cluster_service.go`'s `computeClusterHealthStatus`
+  is yet another independent, hand-rolled live-health heuristic
+  (simple node-ready / pod-failure-ratio thresholds), not reusing
+  `internal/healthscore` at all. Flagged for the gap register, not
+  fixed in this pass — consistent with this program's own discipline
+  of recording rather than auto-implementing newly-found items outside
+  the current scope.
+  **A real data race caught by `-race`, not just a code-review
+  oversight**: the first version of Phase 0 P1 follow-up #3's fix
+  (sync-timeout testability) used a shared package-level
+  `var initialSyncTimeout`, mutated directly by its own tests. Running
+  the full suite surfaced a genuine `WARNING: DATA RACE` — an earlier
+  `lifecycle_test.go` test's `Start()`-spawned background goroutine
+  (not joined when that test function returned) was still reading the
+  var when a later test wrote to it. Fixed by moving the timeout to a
+  per-engine `ClusterGraphEngine.syncTimeout` field, set once before
+  `Start()` on each test's own engine instance — race-free by
+  construction, not by luck. Confirmed via 5 consecutive clean
+  `-race` runs of the graph package plus a clean full-backend run
+  afterward. This is the second real bug this program's own
+  verification discipline caught mid-pass (after Phase 2's DaemonSet-
+  pod regression) — both were found specifically because testing and
+  live verification were never skipped in favor of "it builds."
+
+- **Intelligence Phase 0 P1 follow-up #4 — SPOF reason text now
+  surfaces the articulation-point cause (2026-11-11).** The Phase 0
+  audit found `internal/intelligence/spof/inventory.go`'s
+  `determineSPOFReason`/`generateRemediations` only ever checked
+  capacity signals (`Replicas`/`HasPDB`/`FanIn`) — `NodeInfo` had no
+  field for the topological half of `IsSPOF` (graph articulation
+  points). Since `Replicas` is `0` for every non-workload kind
+  (ConfigMap/Secret/PVC/NetworkPolicy/Node — `getReplicaCountFromResources`
+  only resolves Deployment/StatefulSet/DaemonSet/ReplicaSet), a resource
+  flagged `IsSPOF` **solely** because it's a genuine articulation point
+  got "Single replica — no redundancy if this pod fails" and a full
+  scale/HPA/PDB/topology-spread remediation set — all nonsensical for a
+  kind with no replicas at all. Confirmed earlier in this program
+  (Intelligence Phase 2): `ConfigMap/kube-system/kube-root-ca.crt` hit
+  exactly this path when flagged via articulation point.
+  Fixed by threading `IsArticulationPoint` through to `NodeInfo` (one
+  construction site, `internal/api/rest/spof_handler.go`, confirmed via
+  repo-wide grep) and checking it **first**, ahead of the capacity
+  branches, in both functions: a distinct, honest reason
+  ("No alternate path in the dependency graph — this resource
+  structurally bridges otherwise-disconnected resources",
+  code `topological-bridge`) and a `redundant-path` remediation instead
+  of the replica-based ones, which are now gated on `Replicas > 0` so
+  they're only offered for kinds that actually have a replica concept.
+  A workload that's both a bridge and under-replicated gets both pieces
+  of advice — this isn't an either/or.
+  7 new unit tests (new `inventory_test.go`) + full backend race suite:
+  0 failures. Live-verified against `kind-kubilitics-phase-e`:
+  `Node/kubilitics-phase-e-control-plane`, flagged SPOF via articulation
+  point, now gets `topological-bridge` with **only** the `redundant-path`
+  remediation (previously would have gotten the full nonsensical
+  scale/HPA/PDB/topology-spread set); `coredns` Deployment (also an
+  articulation point in this check) correctly keeps `hpa`/`pdb` advice
+  alongside `redundant-path` since it genuinely lacks both and has a
+  real replica count. `kindnet-h82bb`/`kube-proxy-z79fc`/DaemonSets
+  remain correctly absent from `/spofs` — no regression.
+
+- **Intelligence Phase 0 P1 follow-up #3 — ClusterGraphEngine RBAC/sync-
+  failure visibility (2026-11-11).** The Phase 0 audit found
+  `ClusterGraphEngine.Start()`'s initial `WaitForCacheSync(ctx.Done())`
+  call discarded its return value (a `map[reflect.Type]bool` naming
+  exactly which informer types did/didn't sync) and had no timeout of
+  its own — `ctx` is the engine's full lifecycle context, cancelled
+  only on `Stop()`. A single resource kind whose informer could never
+  sync (most commonly 403 Forbidden from a restrictive RBAC role, but
+  also any sustained connectivity issue) meant `rebuild()` never ran at
+  all: the engine served the empty placeholder snapshot forever,
+  `Status().Ready` stayed permanently `false`, with zero diagnostic
+  signal anywhere about why. Fixed by: wrapping the initial sync wait in
+  a bounded, test-overridable timeout (`initialSyncTimeout`, a `var`
+  not `const`, default 60s); **using** the previously-discarded return
+  map to identify exactly which kinds failed; and always calling
+  `rebuild()` regardless, so the engine serves whatever DID sync instead
+  of freezing entirely over one forbidden kind.
+  **A real design flaw found and fixed via testing, not just the
+  implementation**: the first version stored the degraded message in
+  the existing `e.lastError` field — which gets unconditionally
+  overwritten to `""` on every successful `rebuild()`, including the
+  routine debounced rebuilds `markDirty()` schedules for the Add events
+  of the kinds that DID sync (2s debounce). The message was silently
+  erased within one debounce cycle, in production as much as in the
+  test that caught it. Fixed by adding a separate, sticky
+  `e.syncWarning` field that `Status()` merges in independently of
+  `lastError`'s own churn — a kind that failed its initial sync almost
+  certainly won't start syncing later without an RBAC change, which
+  needs a new engine instance anyway, so persisting the warning for the
+  engine's lifetime is the right default.
+  2 new regression tests (`lifecycle_test.go`, using the existing
+  `k8sfake` pattern + a `PrependReactor` returning `apierrors.NewForbidden`
+  for Secrets): the forbidden-kind case becomes ready within the
+  test-scoped timeout with a specific, named error, and the happy-path
+  case stays error-free (explicit non-regression pin). Full backend
+  race suite: 0 failures. Live-verified against
+  `kind-kubilitics-phase-e`: the engine still starts and warms up
+  normally; `kindnet-h82bb`/`kube-proxy-z79fc`/the DaemonSets remain
+  correctly non-SPOF. (`coredns` Deployment showed `isSPOF: true` in
+  this check, vs. `false` in some earlier passes' live checks —
+  confirmed via `kubectl` its replicas/HPA/PDB are genuinely unchanged
+  [2 replicas, no HPA, no PDB, a real capacity SPOF per the
+  long-established rule]; the earlier `false` readings are explained by
+  `fanIn` depending on the `kube-dns` Service edge resolving by
+  snapshot-build time, which can vary run to run on a live,
+  continuously-reconciling cluster — not a regression from this change,
+  which touches only `Start()`'s sync-wait/error-surfacing logic, not
+  SPOF/scoring.)
+  Deliberately out of scope, per the approved plan: per-kind partial
+  collection in `collectResources()` (today, any one kind's *steady-
+  state* list error still aborts that whole rebuild attempt — a
+  separate, larger refactor mirroring `internal/k8s/informer.go`'s
+  aux-factory isolation) and per-informer `SetWatchErrorHandler` for
+  ongoing watch errors after the initial sync window.
+
+- **Intelligence Phase 0 P1 follow-up #2 — Service resilience now
+  derived from its backing workload (2026-10-27).** The Phase 0 audit
+  found `computeResilience`'s `"Service"` case
+  (`internal/graph/scoring_v2.go`) appended a factor note *"Resilience
+  from backing workload"* but never actually read
+  `Replicas`/`HasHPA`/`HasPDB` — every Service in the cluster scored a
+  flat 100 resilience regardless of its backing Deployment's real
+  posture, directly understating its criticality (the same consequence
+  class as the controlled-Pod resilience bug Feature 2 already fixed
+  once this session). Fixed by: resolving each Service's backing
+  workload via the existing Service→owner `"selects"` edge
+  (`forward[key]` in `builder.go`'s per-node loop, same insertion point
+  and map-iteration-order discipline as the adjacent Pod-owner
+  resolution) and feeding its real replicas/HasHPA/HasPDB into the
+  Service's own `ResilienceInput`; `computeResilience`'s `"Service"`
+  case now applies the same Deployment/StatefulSet penalty formula.
+  Multiple backing workloads (a broad selector matching pods from two
+  distinct owners) resolve to the **worst** (lowest-replica) one —
+  worst-case-dominates, the same principle Features 2 and 4 already
+  established. A Service whose selector matches nothing (no resolvable
+  backing workload — external/manually-managed Service) deliberately
+  keeps the old flat-100 behavior, now with an honest factor note ("No
+  backing workload resolved") instead of the previous, inaccurate one.
+  6 new unit tests (`scoring_v2_test.go`) + 3 new `BuildSnapshot`-level
+  tests (`builder_test.go`, including the worst-of-multiple-backing-
+  workloads case) all pass; full backend race suite: 0 failures.
+  Live-verified against `kind-kubilitics-phase-e`: the real `kube-dns`
+  Service's Resilience sub-score is now **57** (was a flat 100),
+  correctly showing "resilience from backing workload: 2 replica(s)" /
+  "no autoscaler" / "no disruption budget" — exactly the real
+  `coredns` Deployment's posture. `kindnet-h82bb`/`kube-proxy-z79fc`/
+  `coredns` all remained correctly unaffected — no regression.
+
+- **Intelligence Phase 0 P1 follow-up #1 — Node-to-Pod scheduling wired
+  as a first-class graph edge (2026-10-26).** The Phase 0 audit found
+  `corev1.Node` resources weren't collected by `ClusterGraphEngine` at
+  all, and `pod.Spec.NodeName` was captured only into a side-map
+  (`GraphSnapshot.PodNodes`) consumed solely by `computeNodeDrain`'s own
+  direct scan — Node never participated in `Forward`/`Reverse`
+  adjacency, so Tarjan's articulation points and Brandes' betweenness
+  centrality never accounted for node-level failure domains at all.
+  Fixed, purely additively (PodNodes/computeNodeDrain untouched, already
+  correct): added Node collection to `internal/graph/engine.go`
+  (informer + `collectResources`), registered Node as a graph node in
+  `builder.go`, and a new `inferNodeSchedulingDeps` (`inference.go`)
+  Pod→Node edge from `pod.Spec.NodeName`, existence-checked against the
+  collected Node list (no phantom nodes, same discipline as Phase 2).
+  A Node is deliberately NOT given the DaemonSet-style `IsSPOF`
+  exclusion — a Node being a genuine structural bridge is a real,
+  valuable finding, unlike a DaemonSet pod's expected, self-healing
+  failure.
+  **Scope finding, documented rather than silently discovered and
+  dropped**: co-locating ALL of one Deployment's replicas on a single
+  Node does NOT by itself make that Node a Tarjan articulation point —
+  the Deployment's own "owns" edges already connect its replicas to each
+  other independent of node placement, so an alternate path exists.
+  "This Deployment has zero node-level redundancy" is a different,
+  simpler aggregation question (count distinct NodeNames across a
+  workload's pods) than graph connectivity, and is NOT solved by this
+  pass — a good candidate for a dedicated, separately-scoped signal if
+  node-spread awareness becomes a priority.
+  Full backend race suite: 0 failures. Live-verified against
+  `kind-kubilitics-phase-e`: the cluster's Node now appears as a
+  connected graph node; `kindnet-h82bb`, `kube-proxy-z79fc`, and
+  `coredns` all remain correctly unaffected (the exact live-only
+  regression class the previous pass, Intelligence Phase 2, found and
+  fixed for a different edge type — repeated here specifically because
+  of that precedent, and this time clean on the first live check).
+
+- **Intelligence Phase 2 — ConfigMap/Secret/PVC/PV/StorageClass/NetworkPolicy
+  graph edges wired in (2026-10-26).** A multi-agent audit of the
+  intelligence-upgrade program (Features 1-4) found a real P0 defect:
+  `internal/graph/builder.go` registered ConfigMap, Secret, PVC, and
+  NetworkPolicy as graph nodes but never connected them to anything —
+  zero edges, ever (confirmed via exhaustive grep for `VolumeSource`/
+  `EnvFrom`/`ClaimName` across the whole graph package). Deleting a
+  ConfigMap mounted by 50 Pods showed **zero affected resources** in
+  Blast Radius — a silent false negative. PersistentVolume and
+  StorageClass weren't even collected by this engine at all. Fixed by:
+  - Four new edge-inference functions in `internal/graph/inference.go`
+    (`inferConfigDeps`, `inferStorageDeps`, `inferNetworkPolicyDeps`):
+    Pod→ConfigMap/Secret/PVC (volumes, projected volumes, env, envFrom,
+    imagePullSecrets), PVC→PV→StorageClass, NetworkPolicy→Pod
+    (`spec.podSelector` only — NOT `ingress[].from`/`egress[].to` peer
+    rules, which would be effective-traffic analysis, a separate,
+    larger, explicitly out-of-scope concern). Missing targets create no
+    phantom nodes; cross-namespace references correctly never match.
+    This mirrors (doesn't import — incompatible types) already-correct,
+    already-tested field-level logic discovered in
+    `internal/topology/v2/relationships/{volume_mount,projected_volume,
+    env_ref,storage,selector}.go`, written earlier for a different
+    consumer (the topology-v2 visualization) — a third, independent
+    relationship-inference engine. Unifying all three is flagged as a
+    separate, larger refactor, not attempted here.
+  - PersistentVolume and StorageClass informers/collection added to
+    `internal/graph/engine.go`.
+  - `internal/graph/spof.go`'s `isSPOFFromSignals`: replaced the
+    `DaemonSet`-only blacklist with a `capacityScoredKinds` allowlist
+    (`Deployment`/`StatefulSet`/`ReplicaSet`) — every other kind
+    (including the newly-wired ConfigMap/Secret/PVC/NetworkPolicy, and
+    pre-existing Service/Ingress/ServiceAccount) previously fell through
+    to `getReplicaCountFromResources` returning 0, which the
+    `surviving<=0` branch treated as "unconditionally capacity-exceeded"
+    the instant `fanIn>0`. This was **already a latent pre-existing bug**
+    for any Service fronted by an Ingress (also fixed by this change,
+    confirmed via regression test) and would have made every single
+    newly-wired ConfigMap/Secret/PVC/NetworkPolicy immediately flag as a
+    capacity SPOF with a meaningless "0 replicas" reason.
+  - **A real regression found and fixed via live verification, not just
+    unit tests**: wiring the new ConfigMap edges made `kindnet-h82bb`/
+    `kube-proxy-z79fc` (DaemonSet-owned pods, the canonical "not a SPOF"
+    sanity check used throughout Features 1/3/4's own live verification)
+    become genuine Tarjan articulation points — their DaemonSet's entire
+    connection to the rest of the graph routed through that one pod's new
+    "mounts" edge to `kube-root-ca.crt` (the auto-injected, boilerplate,
+    per-namespace CA bundle nearly every pod references). Topologically
+    correct, but DaemonSets run one pod per node by design — that pod
+    failing is expected and self-healing, not a structural outage risk.
+    Fixed by extending the existing DaemonSet exclusion in `IsSPOF`
+    (`internal/graph/spof.go`) to BOTH halves (topological and capacity),
+    not just capacity as before. Regression test:
+    `TestBuildSnapshot_DaemonSetPodBridgingSharedConfigMapNotSPOF`.
+    Confirmed live after the fix: `kindnet-h82bb`/`kube-proxy-z79fc` are
+    correctly `isSPOF: false` again.
+  - Live-verified against a real kind cluster: `ConfigMap/kube-system/
+    coredns` now correctly shows 4 affected resources in blast radius
+    (both coredns Pods via "mounts", the Deployment via "owns", the
+    `kube-dns` Service via "selects" — the cascade model even propagates
+    through it) — previously 0.
+  - **Known limitation, not a bug**: `ConfigMap/kube-system/kube-root-ca.crt`
+    (or any other boilerplate, auto-injected ConfigMap with very high
+    fan-in) can flip in and out of being a genuine Tarjan articulation
+    point as the live cluster's pod set changes slightly — structurally
+    accurate per the algorithm, but the SPOF reason-text generator
+    (`internal/intelligence/spof/inventory.go`'s `determineSPOFReason`)
+    has no branch for the topological cause and would show a misleading
+    "single replica" reason if this ever surfaces for a non-Pod kind.
+    This is the already-identified, separately-scoped P1 follow-up
+    ("explicit articulation-point explanations in SPOF findings") from
+    the Phase 0 audit — not fixed in this pass.
+  - Full backend race suite: 0 failures. 23 new regression tests across
+    `inference_config_test.go` and `builder_test.go`, including the
+    exact 50-Pod-mounting-one-ConfigMap reproduction of the original
+    defect report, asserting exact affected resource identities.
+  - Remaining P1 follow-ups from the same audit, separately scoped, not
+    touched in this pass: Node-to-Pod scheduling as a first-class graph
+    edge (SPOF/betweenness currently never see node-level failure
+    domains), Service-kind resilience hardcoded to 100 (never actually
+    derives from its backing workload), `ClusterGraphEngine`'s own
+    informer path having no RBAC/sync-failure visibility, and
+    `internal/healthscore` vs `internal/intelligence/health` being two
+    disconnected concepts both surfaced to users as "health."
+
+- **SPOF Detection: topological articulation points added alongside a
+  cascade-consistent capacity check (2026-10-26).** The intelligence-layer
+  review found `isSPOFFromSignals` was a pure capacity heuristic
+  (`replicas <= 1 && !hasHPA && fanIn > 0`) with no notion of graph
+  *structure* — a resource with 5 healthy replicas could still be a true
+  single point of failure if it's the only path connecting two parts of
+  the dependency graph, which the old rule could never express. It also
+  disagreed with Feature 1's own cascade model on `coredns` (2 replicas,
+  no HPA): the cascade engine correctly showed losing 1 of 2 replicas
+  cascades, but the old SPOF rule didn't flag it (`replicas<=1` is false
+  for `replicas==2`). Replaced with
+  `IsSPOF = ArticulationPoint(node) || CapacitySPOF(node)` — two
+  independently-grounded, independently-testable conditions, not one
+  combined heuristic (topological and capacity SPOF-ness are genuinely
+  different failure mechanisms in network-reliability analysis: no
+  alternate path at all, vs. insufficient redundancy along an existing
+  path):
+  - `internal/graph/articulation.go` (new) — Tarjan's algorithm
+    (1972, the standard DFS discovery-time/low-link method for cut-vertex
+    detection, O(V+E)), iterative to avoid recursion-depth risk on large
+    clusters. Computed once per `BuildSnapshot`, reusing the same
+    undirected adjacency Feature 1's betweenness centrality already
+    builds (`buildUndirectedAdjacency`) — no new adjacency construction.
+    New `GraphSnapshot.NodeArticulationPoint map[string]bool` field.
+  - `isSPOFFromSignals` rewritten to use the *same*
+    `cascadeOverloadThreshold`/HPA-ceiling arithmetic as
+    `cascade.go`'s per-workload capacity check, instead of an
+    independently-invented threshold: losing your only/last replica is
+    unconditionally a SPOF (`surviving<=0`); otherwise a SPOF if the
+    resulting load factor exceeds the 1.2x overload threshold and HPA
+    headroom doesn't cover it. This is a deliberate, documented widening
+    — `coredns` (2 replicas, no HPA) now correctly flags, matching what
+    the cascade engine already independently demonstrated in Feature 1.
+  - `IsSPOF` checks `NodeArticulationPoint` first, then falls through to
+    the capacity check — a resource can be a SPOF for either reason,
+    independently of the other.
+  - `detectRisks`'s SPOF risk-indicator text deliberately stays
+    capacity-only (no graph-topology access at that call site, and "single
+    replica with dependents" is naturally a capacity statement) — not
+    extended to mention topological SPOF-ness in this pass; recorded here
+    so it isn't mistaken for an oversight later.
+  - Live-verified against a real kind cluster: `coredns` (both pods and
+    the Deployment) now correctly appear in `/spofs` and
+    `/topology/criticality` with `isSPOF: true` — the headline,
+    demonstrable improvement. `kindnet-h82bb`/`kube-proxy-z79fc`
+    (DaemonSet-owned pods, Feature 1's own live-test resources) correctly
+    remain `isSPOF: false`, confirming the new articulation-point check
+    doesn't sweep in resources it shouldn't.
+  - Intentional capacity-SPOF widening rippled into existing fixture-based
+    tests across `graph`, `simulation`, and `autopilot` (e.g. a 3-replica,
+    no-HPA `payment-svc` now correctly flags SPOF where the old
+    `replicas<=1` rule missed it) — all updated with comments explaining
+    the behavior change is expected, not a regression to route around.
+  - Risk Ranking (Feature 4) remains a separate, not-yet-started feature
+    in the same program.
+
+- **Blast Radius: real cascade modeling added (2026-10-24).** The
+  intelligence-layer review found Blast Radius was deterministic BFS
+  reachability only — "everything downstream is affected," no distinction
+  between a dependency that degrades gracefully and one that actually
+  fails too. Added, on top of the existing BFS (not replacing it):
+  - `internal/graph/betweenness.go` — Brandes' algorithm betweenness
+    centrality, replacing the already-dead PageRank machinery
+    (`simplePageRank`/`ComputeCriticalityScore`/`ScoringParams`, deleted).
+    Blended with fan-in (not replacing it) in `computeExposure`'s
+    no-OTel-data fallback.
+  - `internal/graph/cascade.go` — `SimulateCascade`, a load-redistribution
+    cascading-failure model (Motter–Lai, standard in
+    critical-infrastructure/power-grid research): when a workload loses
+    some but not all replicas, checks whether surviving capacity (current
+    HPA `MaxReplicas` ceiling, newly captured in
+    `GraphSnapshot.NodeMaxReplicas` — was parsed and discarded before)
+    can absorb the redistributed load; only workloads that actually
+    exceed capacity cascade onward to their own dependents. A workload
+    that survives its own capacity check stops the cascade there — the
+    precise, demonstrable difference from plain reachability.
+  - New `BlastRadiusResult.Cascade` field (nullable; populated for
+    pod-crash/workload-deletion/node-drain, omitted for
+    namespace-deletion where "lost capacity" isn't coherent).
+  - Live-verified against a real kind cluster: losing 1 of coredns' 2
+    replicas (no HPA) correctly cascades to the `kube-dns` Service
+    losing its only backing; a small loss relative to a large replica
+    count (documented 1.2x overload threshold in `cascade.go`) correctly
+    stays contained.
+  - Monte Carlo confidence bands (run the model N times, report "87% of
+    simulations stay contained") were explicitly deferred as a fast-follow
+    — not built. Wiring real metrics-server CPU/memory utilization into
+    the load model (currently a documented uniform-per-replica
+    assumption) is the natural next precision upgrade. Frontend rendering
+    of `Cascade` is not yet wired up — backend-first, data shape proven.
+  - Criticality scoring, SPOF detection, and risk-ranking algorithm
+    upgrades are separate, not-yet-started features in the same program.
+
+- **P0 — app unresponsive after laptop sleep/wake until force-quit and
+  relaunch (2026-10-24).** User-reported: after the laptop slept and was
+  woken, the app showed as open in the macOS dock but the window never
+  reappeared on click; only quitting and relaunching restored it.
+  Diagnosed by reading the Tauri shell's event loop (not reproduced live —
+  system-sleep timing isn't practically reproducible in an automated
+  session; see `UNVERIFIED` note below): `kubilitics-desktop/src-tauri/src/main.rs`'s
+  `.run(|app_handle, event| ...)` only matched `RunEvent::Exit`. The main
+  window's `CloseRequested` handler hides (not closes) the window —
+  "minimize to tray" — and the only code paths that show+focus it again
+  were wired to the tray icon click (`tray.rs`), never to
+  `RunEvent::Reopen`, Tauri's event for macOS's
+  `applicationShouldHandleReopen` — the exact mechanism the OS uses when
+  the dock icon is clicked to reactivate a backgrounded app, which is
+  what happens after sleep/wake. Fixed by adding a `#[cfg(target_os =
+  "macos")] RunEvent::Reopen` arm that calls the same `window.show()` +
+  `window.set_focus()` the tray handler already used. Backend health-monitor
+  loop, HTTP client (`AbortSignal.timeout()` on every fetch), and
+  WebSocket reconnect (`visibilitychange`-triggered) were all checked and
+  found already hardened against sleep/wake — not implicated.
+  **UNVERIFIED — could not reproduce** the actual sleep/wake transition in
+  this session (no way to suspend/resume this machine mid-session); the
+  fix addresses the one concrete gap found by reading the event-loop code
+  (a categorically absent handler, not a timing race), but if the symptom
+  recurs after this fix ships, re-open and check for a wedged
+  NSWindow/WKWebView independent of app-level event handling (would need
+  Console.app log correlation around a real sleep/wake to diagnose).
+
+- **P1 — Fleet page cluster list could disagree with sidebar/header
+  cluster list (2026-10-24).** User-reported: "so many discrepancies...
+  couldn't understand which one is true." Two separate, pre-existing root
+  causes, both confirmed by reading the code:
+  1. `GetFleetOverview` (`internal/api/rest/fleet.go`) called
+     `clusterService.ListClusters` directly, skipping the BE-AUTHZ-001
+     per-user permission filter `ListClusters` (the sidebar/header's
+     source) applies — in auth-enabled mode, a non-admin user's Fleet
+     page could show clusters the sidebar correctly hid. `GetFleetSearch`
+     had the identical gap. Fixed by extracting the filter into
+     `Handler.filterClustersByUserPermission` and calling it from all
+     three call sites, so they can't drift again. Regression test:
+     `TestGetFleetOverview_AppliesSamePermissionFilterAsListClusters`.
+  2. The two frontend hooks backing these surfaces
+     (`useClustersFromBackend` for the sidebar/header, `useFleetOverview`
+     for Fleet) hit different endpoints with no shared cache, and had
+     asymmetric polling — Fleet self-heals every 30s
+     (`refetchInterval`), the sidebar/header hook only refetched on
+     mount/focus/manual invalidation. After any backend blip or external
+     cluster change, the sidebar could stay stale indefinitely relative
+     to Fleet if the user didn't refocus the window. Fixed by giving
+     `useClustersFromBackend` the same 30s `refetchInterval`. A prior
+     "Headlamp-style cluster sync" (name+serverURL identity matching,
+     shipped ~Apr 20) does NOT cover this gap — confirmed via git log
+     that its files (`backendClusterAdapter.ts`, the old `clusterStore`)
+     were deleted in a later refactor (`5bc5b2e4`), and even before that,
+     it only ever governed which cluster is *active*, not why the two
+     *list*-producing hooks disagree. A full architectural unification
+     (one hook, one cache, for "the list of clusters") was deliberately
+     NOT done here — out of scope for this fix, flagged as a good
+     candidate for a dedicated session if the two surfaces drift again
+     in a way this staleness fix doesn't cover.
 
 - **P0 — unreachable-cluster identity collision causing app-wide freeze
   (2026-10-10).** User-reported: clicking an inaccessible/unreachable
@@ -550,3 +1093,352 @@ at the next upstream release of the relevant tool.
   indicator instead of an undifferentiated spinner, or pre-warming
   informers at cluster-registration time instead of on first dashboard
   visit.
+
+- **Follow-up (2026-12-05): real informer-sync progress instead of an
+  undifferentiated "Connecting…" spinner.** The previous slow-connect fix
+  (above) bounds worst-case latency but doesn't tell the user anything
+  about what's actually happening during a brand-new connection's warm-up
+  — "Connecting…" looks identical whether the cluster is seconds away or
+  permanently stuck. `InformerManager` only ever exposed `HasSynced()`
+  (one all-or-nothing bool for the whole ~34-kind main factory) — no way
+  to report partial progress.
+  Added `InformerManager.SyncProgress() (synced, total int)`
+  (`internal/k8s/informer.go`), counting each registered informer's own
+  `HasSynced()`. Needed plumbing first: most `setupXInformer` functions
+  register their store directly (`im.stores["Kind"] =
+  informer.GetIndexer()`) rather than through the one shared helper
+  (`setupInformer`) — only 12 of ~34 kinds went through it. Added an
+  `informers map[string]cache.SharedIndexInformer` field alongside the
+  existing `stores` map, populated at the same ~34 call sites (one
+  mechanical, scripted change — `im.stores["Kind"] = ...` and
+  `im.informers["Kind"] = informer` always appear as a pair now).
+  Surfaced via two new fields on `models.ClusterSummary`
+  (`InformerCachesSynced`/`InformerCachesTotal`), populated in
+  `buildClusterSummary` right after the summary struct is built.
+  Frontend: `ClusterHealthWidget.tsx`'s "Connecting to cluster…" state now
+  reads `useClusterSummary` (same query `useHealthScore` already fetches
+  internally — React Query dedupes, no extra request) and shows
+  "Connecting to cluster… 18/26 resource caches ready" when the backend
+  reports progress, falling back to the bare spinner text otherwise.
+  Regression tests: `internal/k8s/informer_sync_progress_test.go` (4
+  cases: nil-manager, before-start, after-start-fully-synced, and that
+  both registration styles — shared helper and direct — count equally),
+  `internal/api/rest/handler_sync_progress_test.go` (end-to-end: a real
+  `InformerManager.Start()` against a fake clientset, asserting the HTTP
+  response carries matching synced/total), `ClusterHealthWidget.test.tsx`'s
+  new progress-text case. Full backend suite (`go test ./...`, plus
+  `-race` on the touched packages) and frontend (`tsc`/`eslint`/`vitest`)
+  clean.
+  Also used this investigation to re-verify the original Oct-10 P0
+  ("clicking an unreachable cluster froze the whole app") is still
+  correctly fixed and not regressed: `AddCluster`'s connection test
+  remains hard-capped at 5s server-side (`internal/service/
+  cluster_service.go`'s `regCtx`), 20s client-side — confirmed by reading
+  the code directly, not assumed. No fix needed there.
+
+- **Architecture-level fix (2026-12-05): the summary endpoint no longer
+  blocks on cluster network latency at all for cached resource kinds — a
+  stability fix, not a retuned timeout.** The two prior slow-connect
+  entries above (liveListTimeout, SyncProgress) made a cold connection's
+  worst case bounded and visible, but every poll still attempted a live
+  API round trip for every not-yet-synced kind — meaning response time
+  still depended on the cluster's network latency, just capped at 4s
+  instead of 20s. That's a tuned number, not a structural guarantee, and
+  the user explicitly asked for the latter: "a stable solution that works
+  anytime, not just tweaking."
+  The actual fix: `buildClusterSummary`'s fan-out now checks whether an
+  `InformerManager` exists for the cluster (`im != nil`) before ever
+  attempting a live fallback for the ~24 of ~30 kinds that have a cache.
+  If one exists, a cache miss means "not synced YET, but a background sync
+  is already running" (confirmed by reading `GetInformerManager`'s
+  `EnsureActive` lifecycle, `internal/service/cluster_service.go` —
+  informers start on first touch, independent of whether this particular
+  request waits for them) — so the live call is skipped entirely, the
+  field is left at its zero value, and `trackErr(errCacheNotYetSynced)`
+  keeps the existing partial-result contract (`failedListCalls` →
+  `HealthReason`) honest about it. Only the 6 kinds that have NO cache at
+  all (EndpointSlice, LimitRange, ResourceQuota, PriorityClass,
+  Mutating/ValidatingWebhookConfiguration) still make a live call every
+  time, bounded by `liveListTimeout` as before — there's nothing else that
+  would ever populate them.
+  Net effect: a brand-new connection's dashboard summary now returns
+  near-instantly regardless of how slow or fast the cluster's network
+  link is, with real counts filling in on subsequent polls as the
+  background sync (already running) catches up — exactly the Headlamp-
+  style "never block the UI on network latency" property, achieved
+  without replacing the eager ~26-kind fan-out architecture itself (a
+  materially larger, higher-risk rewrite that would need its own dedicated
+  session with a live cluster to validate against).
+  Regression test:
+  `handler_no_live_fallback_when_warming_test.go`'s
+  `TestBuildClusterSummary_SkipsLiveFallbackEntirelyWhenInformerManagerExistsButCold`
+  — uses a pods client that blocks forever if its List is ever called at
+  all (not merely slow), against a real, deliberately-unstarted
+  `InformerManager`, and asserts both that the request returns in well
+  under 1s AND that the blocking client's List was never invoked — proving
+  the live call is skipped outright, not just bounded. Confirmed existing
+  tests (`TestBuildClusterSummary_OneHungResourceTypeIsBoundedAndDoesNotCorruptOthers`,
+  the `liveListTimeout` test, the `SyncProgress` test) still pass unchanged
+  — they use a nil `InformerManager`, which correctly preserves the
+  original bounded-live-call behavior, confirming this change is additive,
+  not a regression of the prior two fixes. Full backend suite
+  (`go test ./...`) and `go vet ./...` clean.
+  Confirmed NOT affected: Fleet's overview path
+  (`internal/service/cluster_service.go`'s own `GetClusterSummary`) is a
+  completely separate implementation from `buildClusterSummary` — this
+  change has zero blast radius into Fleet.
+
+- **Core-layer robustness pass at scale — 50/5k/10k pods (2026-12-05).**
+  User explicitly asked to deprioritize blast-radius/intelligence work and
+  instead harden the core layer (cluster connect, resource browsing,
+  workload actions) for enterprise-scale clusters before any further
+  analysis-feature work. Three parallel audits (backend list/watch path,
+  frontend resource pages, cluster connection/discovery) found and this
+  pass fixed:
+  - **P0 — 10 resource-list pages (Deployments/Services/StatefulSets/
+    DaemonSets/Jobs/CronJobs/Ingresses/ConfigMaps/Secrets/
+    PersistentVolumeClaims) fetched up to 5,000 full objects per request
+    and rendered every row unvirtualized.** At enterprise scale this is
+    the literal "browser tab hangs" failure mode. Pods.tsx/ReplicaSets.tsx
+    already had the right pattern — `useServerPaginatedResourceList`
+    (server-side limit+offset+search+sort, page size capped at 100).
+    Ported all 10 pages to it. ConfigMaps/Secrets/PVCs' stats cards
+    (large/binary/immutable/in-use counts) still need a cluster-wide view
+    a backend aggregate doesn't yet provide, so those three keep their
+    full-list fetch for stats only — same cost as before, not worse, and
+    called out here as a follow-up needing a backend aggregate endpoint
+    rather than silently left as-is.
+    `Nodes.tsx` still does one unbounded full-pod fetch to compute
+    per-node pod counts — this needs a backend aggregate (node→pod-count)
+    to fix properly; no frontend-only fix exists since it genuinely needs
+    every pod's `nodeName`. Flagged, not fixed — needs its own backend
+    task.
+  - **P1 — WebSocket broadcaster had no debounce/coalescing**
+    (`internal/api/websocket/handler.go`'s `SetupInformerHandlers`): every
+    informer event for 26 kinds broadcast immediately into a
+    256-slot-bounded channel that drops/disconnects clients on overflow —
+    exactly what a rolling deploy's event burst on a large cluster would
+    trigger, at the worst possible moment. Added
+    `resourceEventDebouncer` (50ms window, test-overridable via
+    `wsResourceEventDebounceWindow`), coalescing repeated events on the
+    same object into one broadcast per window. Does not reduce
+    distinct-object burst volume by design — only redundant repeat
+    traffic from flapping/thrashing objects, which is the actual overflow
+    trigger. Regression tests: `debounce_test.go`.
+  - **P1 — "not actually exotic" sort keys were still O(cluster-size) per
+    request regardless of page size** (`internal/k8s/informer.go`'s
+    `ListFromCacheWithPagination`): the existing fast-path pagination only
+    covered name/namespace/creationTimestamp. `status.phase`, `restarts`,
+    `spec.nodeName`, `status.podIP`, `spec.replicas`, `status.replicas`,
+    `status.readyReplicas` — the most-clicked Pods/Deployments columns in
+    practice — still did `ToUnstructured` reflection + a full sort over
+    every cached object every request. Extended the fast path with typed
+    field access for all of these. Regression tests:
+    `informer_pagination_fastpath_extended_test.go`.
+  - **P1 — mid-session watch-drop was invisible, not just unverified.**
+    Investigated: client-go's reflector does relist/resume automatically
+    on a watch error (cache correctness was never at risk), but
+    `HasSynced()`/`SyncProgress()` only ever go false→true and stay true
+    forever by client-go's own contract — so a cluster silently
+    relisting after a connection blip looked identical to one that had
+    been rock-solid the whole time, with zero signal either way. Added
+    `SetWatchErrorHandler` wiring (installed before any factory starts,
+    as client-go requires) that logs clearly and records a per-kind
+    timestamp; `InformerManager.IsResyncing()` reports true for ~30s
+    after a watch error (test-overridable), self-clearing without needing
+    a success callback — the same "sticky signal that doesn't get
+    silently overwritten" principle as `ClusterGraphEngine.syncWarning`
+    (Phase 0 P1 follow-up #3, above), applied to `InformerManager`.
+    Wired into `ClusterSummary.InformerResyncing` (new additive,
+    `omitempty` JSON field) — backend-only for now; a frontend
+    "resyncing" badge is a follow-up, not part of this fix.
+    Regression tests: `informer_watch_error_test.go`.
+  - **P2 — log `tail` had no upper bound** (`internal/api/rest/logs.go`):
+    `tail=99999999` would stream unbounded. Added `clampTailLines`,
+    capped at 10,000, clamps rather than errors. Regression test:
+    `logs_tail_cap_test.go`.
+  **Confirmed already solid, no action needed:** multi-cluster informer
+  startup is properly isolated (per-cluster `singleflight.Group` + mutex,
+  confirmed no global lock spans client resolution or informer start —
+  several large clusters added simultaneously sync independently); the
+  existing `ENTERPRISE-SCALE-RELIABILITY-REPORT.md` campaign's bounded
+  fan-out, lazy informer lifecycle, and name/namespace/creationTimestamp
+  fast-path pagination all still hold up on direct re-read.
+  **Still open, correctly deferred (needs its own task):** Topology's
+  namespace-drill-down worst case at 5-10k pods remains untested against
+  a real large cluster (`ENTERPRISE-SCALE-RELIABILITY-REPORT.md` §20
+  item 1) — full build/vet/`-race` test suite clean across all backend
+  packages; frontend `tsc -p tsconfig.app.json` shows zero new errors
+  (confirmed by diffing error output against the pre-change baseline) and
+  the full `vitest run src/pages` suite (70 passed, 1 skipped) is
+  unaffected.
+
+- **Core-layer robustness pass, follow-ups closed (2026-12-05).** Two
+  items deferred from the same-day scale pass above (needs a backend
+  aggregate, not a frontend patch) are now closed:
+  - **Nodes.tsx's redundant unbounded pod fetch** (used only to compute
+    per-node pod counts, duplicating Pods.tsx's own fetch) replaced with
+    a new `GET /clusters/{clusterId}/resources/pods/counts-by-node`
+    aggregate, computed server-side from the informer cache.
+  - **ConfigMaps/Secrets/PersistentVolumeClaims stats cards** replaced
+    their full-list client fetch with new per-kind `.../resources/
+    {configmaps,secrets,persistentvolumeclaims}/stats` aggregates.
+    **Found a real correctness bug while fixing the perf one**:
+    ConfigMaps.tsx's `inUse`/`unused` stat tiles computed "is this
+    ConfigMap referenced by anything" via one backend HTTP call per
+    ConfigMap (`useQueries`), capped at the first 100 — on any cluster
+    with more than 100 ConfigMaps, those stat tiles were silently wrong,
+    not just slow, undercounting `inUse` for every ConfigMap past the
+    cap. The new `GetConfigMapStats` endpoint does one pass over all
+    pods to build a referenced-keys set (reusing the existing
+    `podReferencesConfigMap` detection logic, generalized to collect all
+    references per pod in one pass instead of one query per ConfigMap),
+    then one pass over all ConfigMaps — fixing the undercount and the
+    N+1 in the same change. Regression test
+    `TestGetConfigMapStats_InUseCorrectAcross150Items` proves 75/150
+    reports correctly where the old 100-item-capped approach would have
+    undercounted. Secrets.tsx was checked and ruled out — it has no
+    equivalent all-items stat tile, only the already-bounded
+    per-visible-row "Used By" tooltip, so no equivalent bug existed
+    there. Each page's per-row "Used By"/"usage" column still uses the
+    narrower, pre-existing per-visible-page lookup — unchanged, since
+    that's a different, already-bounded concern from the stat tiles.
+  - **Topology namespace-drill-down at 5-10k pod scale — investigated,
+    confirmed already adequate, not a defect.** The other deferred item
+    (`ENTERPRISE-SCALE-RELIABILITY-REPORT.md` §20 item 1). Traced the
+    actual code path first: `useTopologyData.ts` already fires exactly
+    one unscoped backend request regardless of whether 0, 1, or all N
+    namespaces are selected — "expand many/all namespaces" is a
+    client-side re-filter of already-fetched data (`filterByNamespaces`,
+    O(nodes+edges), Set-based), never N backend round-trips; already
+    proven by an existing test suite
+    (`useTopologyData.test.tsx`). The genuinely untested variable was
+    whether the single unscoped `Engine.BuildGraph` call stays fast when
+    the cluster's objects are spread across many distinct namespaces —
+    every prior benchmark hardcoded a single namespace. New load test
+    (`internal/topology/namespace_scale_test.go`, same `fake.
+    NewSimpleClientset` convention as `engine_resource_test.go`): 10,000
+    pods + Deployment/ReplicaSet/Service/ConfigMap/Secret per namespace
+    across 250 distinct namespaces. Measured: unscoped `BuildGraph`
+    (the real "many/all namespaces" path) ~70-90ms for ~11,500 nodes;
+    scoped to 1 namespace &lt;1ms, correctly returning only that
+    namespace's 46 nodes (confirms `PruneDisconnectedClusterScoped` and
+    namespace-scoped List calls take effect). No fix needed — this
+    closes §20 item 1 as "tested, confirmed adequate," not "still
+    unknown."
+  Full backend suite (`go build`/`vet`/`test -race`, all packages) and
+  frontend (`tsc -p tsconfig.app.json`, `vitest run src/pages` — 72
+  passed/1 skipped) clean.
+
+- **Desktop P0 — app unresponsive after closing the window until force-quit
+  and relaunch; verified fix (2026-12-05).** User-reported (multiple Mac
+  users): after clicking the window's close button, the app stays in the
+  Dock, but clicking the Dock icon to reopen it does nothing — the user
+  has to force-quit and relaunch.
+  **Root cause, confirmed by reading the code:**
+  `kubilitics-desktop/src-tauri/src/main.rs`'s window `CloseRequested`
+  handler hides (not closes) the main window — "minimize to tray" by
+  design — but the only code paths that called `window.show()` +
+  `window.set_focus()` again were wired to the tray (menu-bar) icon's
+  click handler, never to `RunEvent::Reopen` (Tauri's event for macOS's
+  `applicationShouldHandleReopen`, fired when the Dock icon is clicked to
+  reactivate a backgrounded app with no visible windows). Clicking the
+  Dock icon after closing the window had no handler at all — the app
+  looked "open" (process alive, Dock icon present) but nothing brought
+  the window back.
+  **Fix:** added a `#[cfg(target_os = "macos")] RunEvent::Reopen` arm
+  that calls the same `window.show()` + `window.set_focus()` the tray
+  handler already used.
+  **Live-verified, not just read**: built a real signed `Kubilitics.app`
+  (`APPLE_SIGNING_IDENTITY` + `npm run build`, hardened runtime, matching
+  production bundling — not the unsigned dev binary) and reproduced the
+  full user flow end to end: launched via `open`, confirmed a real
+  visible window, closed it via the native red close button (window
+  correctly disappears from the OS window list, process stays alive),
+  clicked the Dock icon, confirmed the window reappears, and confirmed it
+  is genuinely responsive — not just visually present — by clicking
+  through to open a cluster and land on a fully interactive Dashboard
+  (real navigation, not a frozen screenshot). Quit via the app's own menu
+  afterward; confirmed the backend/brain sidecars shut down cleanly with
+  no orphaned processes (the existing `RunEvent::Exit` cleanup, unaffected
+  by this change, still works).
+  **A false lead ruled out before shipping, not just assumed away**:
+  testing this first against the unsigned `cargo tauri dev` binary (not a
+  proper `.app` bundle) reproduced a DIFFERENT, more severe symptom —
+  `Reopen` fired correctly and `window.show()`/`set_focus()` both
+  returned success and `is_visible()` reported `true`, yet no window
+  ever appeared on screen at all (confirmed via both the OS window list
+  and Mission Control showing zero windows for the process). Rebuilding
+  as a real signed bundle and testing again showed this did NOT
+  reproduce there — the dev-mode-only symptom was a `cargo run`
+  dev-tooling artifact (likely related to running an unsigned, unbundled
+  binary outside normal LaunchServices registration), not a defect
+  reachable by real users running the signed, bundled, distributed app.
+  Recorded here specifically so a future session doesn't mistake dev-mode
+  testing for production verification on this exact bug again.
+
+- **"Checking connection…" never resolving — root-caused live and fixed
+  (2026-12-05).** User-reported: a registered cluster can show "Checking
+  connection…" on the cluster picker forever — no competitor tool has an
+  equivalent indefinite spinner.
+  **Root cause, confirmed via a real reproduction, not guessed:** found
+  while live-testing the desktop reopen fix (above) — two registered
+  clusters (`kind-kong-workshop`, `kind-nightshift-dev`) whose kubeconfig
+  contexts no longer existed were logged as skipped at startup
+  (`LoadClustersFromRepo`: `"failed to build config: context ... does not
+  exist"`), and on the actual running instance they were stuck showing
+  "Checking connection…" indefinitely. Traced to
+  `cmd/server/main.go`'s reachability checker
+  (`discoveryMgr.SetReachabilityChecker`): when `clusterService.GetClient`
+  fails — which it always will for a cluster with no live client, exactly
+  this orphaned-context case — it returned a bare
+  `ReachabilityStatus{Reachable: false}`, leaving `LastCheckedAt` at its
+  zero value. `ClusterPickerPage.tsx`'s merge logic
+  (`!r.last_checked_at ? 'checking' : r.reachable ? 'reachable' :
+  'unreachable'`) can't tell "never checked yet" apart from "checked, no
+  client exists" — both read as a zero/absent timestamp — so this
+  category of cluster was permanently misclassified as "still checking"
+  instead of settling to "Unreachable."
+  **Fix:** "no live client" is itself a definitive, real-time
+  reachability result, not an absence of one — `newReachabilityChecker`
+  (extracted to `cmd/server/reachability_checker.go` for testability) now
+  returns `LastCheckedAt: time.Now()` and the `GetClient` error as
+  `LastError` on this path, so the frontend correctly resolves to
+  "Unreachable" instead of spinning forever. The success path (a client
+  does exist) is unchanged.
+  Regression test:
+  `reachability_checker_test.go`'s
+  `TestNewReachabilityChecker_NoClientGetsRealTimestampNotZeroValue`,
+  against a narrow `clientGetter` fake (not the full `ClusterService`
+  interface) asserting `LastCheckedAt` is a real, current timestamp and
+  `LastError` is populated. Full backend suite (`go build`/`vet`/`test
+  -race`, all packages) clean.
+
+- **Fleet page cluster list could disagree with sidebar/header cluster
+  list (2026-10-24, committed 2026-12-05).** User-reported: "so many
+  discrepancies... couldn't understand which one is true." Two separate,
+  pre-existing root causes:
+  1. `GetFleetOverview`/`GetFleetSearch` (`internal/api/rest/fleet.go`)
+     called `clusterService.ListClusters` directly, skipping the
+     BE-AUTHZ-001 per-user permission filter `ListClusters` (the
+     sidebar/header's source) applies — in auth-enabled mode, a
+     non-admin user's Fleet page could show clusters the sidebar
+     correctly hid. Fixed by extracting the filter into
+     `Handler.filterClustersByUserPermission` and calling it from all
+     three call sites, so they can't drift again. Regression test:
+     `TestGetFleetOverview_AppliesSamePermissionFilterAsListClusters`.
+  2. The two frontend hooks backing these surfaces
+     (`useClustersFromBackend` for the sidebar/header, `useFleetOverview`
+     for Fleet) hit different endpoints with no shared cache, and had
+     asymmetric polling — Fleet self-heals every 30s, the sidebar/header
+     hook only refetched on mount/focus/manual invalidation. Fixed by
+     giving `useClustersFromBackend` the same 30s `refetchInterval`.
+  Also closed out the last two stragglers from the same-day graph-
+  canonicalization sweep (`a685468e`): `internal/fleet/aggregator.go`
+  and `comparison.go` inlined their own SPOF/criticality cutoffs
+  (`replicas <= 1 && !hasHPA && fanIn > 0`, `score >= 70.0`) instead of
+  using the canonical `graph.GraphSnapshot.IsSPOF`/`CriticalityLevel` —
+  one of these was off by one at the exact boundary score (`>= 70` vs.
+  the canonical `> 70`). Now both call the canonical implementation.
+  Full backend suite (`go build`/`vet`/`test -race` on the touched
+  packages) and frontend `tsc` clean.

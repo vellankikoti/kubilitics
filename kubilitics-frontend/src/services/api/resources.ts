@@ -308,6 +308,79 @@ export async function getServiceAccountTokenCounts(
 }
 
 /**
+ * GET .../resources/pods/counts-by-node
+ * Returns { "<nodeName>": <podCount> }. Replaces fetching every pod
+ * client-side just to group-count by spec.nodeName (unbounded at scale).
+ */
+export async function getPodCountsByNode(
+  baseUrl: string,
+  clusterId: string
+): Promise<Record<string, number>> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/pods/counts-by-node`;
+  return backendRequest<Record<string, number>>(baseUrl, path);
+}
+
+/** Response shape for GET .../resources/configmaps/stats */
+export interface ConfigMapStats {
+  total: number;
+  large: number;
+  withBinary: number;
+  immutable: number;
+  inUse: number;
+  unused: number;
+}
+
+/**
+ * GET .../resources/configmaps/stats
+ * Server-computed in one cache pass — replaces fetching every ConfigMap
+ * client-side plus one consumers HTTP call per ConfigMap (capped at 100,
+ * silently wrong beyond that) for the inUse/unused stat tiles.
+ */
+export async function getConfigMapStats(
+  baseUrl: string,
+  clusterId: string
+): Promise<ConfigMapStats> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/configmaps/stats`;
+  return backendRequest<ConfigMapStats>(baseUrl, path);
+}
+
+/** Response shape for GET .../resources/secrets/stats */
+export interface SecretStats {
+  total: number;
+  opaque: number;
+  tls: number;
+  docker: number;
+  sa: number;
+}
+
+/** GET .../resources/secrets/stats — server-computed type-count stats. */
+export async function getSecretStats(
+  baseUrl: string,
+  clusterId: string
+): Promise<SecretStats> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/secrets/stats`;
+  return backendRequest<SecretStats>(baseUrl, path);
+}
+
+/** Response shape for GET .../resources/persistentvolumeclaims/stats */
+export interface PVCStats {
+  total: number;
+  bound: number;
+  pending: number;
+  lost: number;
+  expanding: number;
+}
+
+/** GET .../resources/persistentvolumeclaims/stats — server-computed phase-count stats. */
+export async function getPVCStats(
+  baseUrl: string,
+  clusterId: string
+): Promise<PVCStats> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/persistentvolumeclaims/stats`;
+  return backendRequest<PVCStats>(baseUrl, path);
+}
+
+/**
  * POST /api/v1/clusters/{clusterId}/resources/deployments/{namespace}/{name}/rollback
  * Body: { revision?: number } — optional; omit to roll back to previous revision.
  */

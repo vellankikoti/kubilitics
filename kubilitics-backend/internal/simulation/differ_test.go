@@ -131,11 +131,15 @@ func TestComputeDiff_ResolvedSPOFs(t *testing.T) {
 	original := buildMutatorFixture()
 	// Deployment/staging/worker: replicas=1, hasHPA=false, has reverse deps -> is SPOF
 	rescoreSnapshot(original)
-	require.True(t, isSPOF(original, "Deployment/staging/worker"), "precondition: should be SPOF")
+	require.True(t, original.IsSPOF("Deployment/staging/worker"), "precondition: should be SPOF")
 
 	clone := CloneSnapshot(original)
-	// Scale up to resolve the SPOF
-	clone.NodeReplicas["Deployment/staging/worker"] = 3
+	// Scale up to resolve the SPOF. 10, not 3: under Feature 3's
+	// cascade-consistent capacity rule, 3 replicas with no HPA is STILL a
+	// capacity SPOF (loadFactor 1.5 > cascadeOverloadThreshold 1.2) — real
+	// resolution needs either enough replicas that losing one stays under
+	// the threshold (10/9 ≈ 1.11), or an HPA with headroom.
+	clone.NodeReplicas["Deployment/staging/worker"] = 10
 	rescoreSnapshot(clone)
 
 	diff := computeDiff(original, clone)
@@ -147,7 +151,7 @@ func TestComputeDiff_ResolvedSPOFs(t *testing.T) {
 			break
 		}
 	}
-	assert.True(t, found, "Deployment/staging/worker should be a resolved SPOF after scale up")
+	assert.True(t, found, "Deployment/staging/worker should be a resolved SPOF after scaling to real redundancy")
 }
 
 func TestComputeDiff_EmptyDiff(t *testing.T) {

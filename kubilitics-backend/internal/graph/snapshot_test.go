@@ -86,14 +86,14 @@ func TestBfsParentsAndPathFromParents(t *testing.T) {
 }
 
 func TestCriticalityLevel(t *testing.T) {
-	assert.Equal(t, "critical", criticalityLevel(100))
-	assert.Equal(t, "critical", criticalityLevel(71))
-	assert.Equal(t, "high", criticalityLevel(70))
-	assert.Equal(t, "high", criticalityLevel(45))
-	assert.Equal(t, "medium", criticalityLevel(44))
-	assert.Equal(t, "medium", criticalityLevel(20))
-	assert.Equal(t, "low", criticalityLevel(19))
-	assert.Equal(t, "low", criticalityLevel(0))
+	assert.Equal(t, "critical", CriticalityLevel(100))
+	assert.Equal(t, "critical", CriticalityLevel(71))
+	assert.Equal(t, "high", CriticalityLevel(70))
+	assert.Equal(t, "high", CriticalityLevel(45))
+	assert.Equal(t, "medium", CriticalityLevel(44))
+	assert.Equal(t, "medium", CriticalityLevel(20))
+	assert.Equal(t, "low", CriticalityLevel(19))
+	assert.Equal(t, "low", CriticalityLevel(0))
 }
 
 // buildTestSnapshot creates a small graph: Service -> Deployment -> ReplicaSet -> Pod
@@ -385,6 +385,15 @@ func TestComputeBlastRadius_HPAStillSPOF(t *testing.T) {
 	depKey := refKey(dep)
 	svcKey := refKey(svc)
 
+	// Feature 3 (cascade-consistent capacity SPOF): replicas=2, not 1 —
+	// losing your ONLY replica is always zero surviving capacity, which
+	// cascade.go's own formula (kept consistent with here) treats as
+	// unconditionally capacity-exceeded regardless of HPA. An autoscaler
+	// can't prevent the outage window from losing the one replica that
+	// currently exists, only help recovery afterward. HPA headroom only
+	// becomes meaningful once there's at least one other replica to
+	// survive on while it reacts — hence replicas=2 plus a real
+	// MaxReplicas ceiling here, not replicas=1.
 	snap := &GraphSnapshot{
 		Nodes:   map[string]models.ResourceRef{depKey: dep, svcKey: svc},
 		Forward: map[string]map[string]bool{svcKey: {depKey: true}},
@@ -392,19 +401,19 @@ func TestComputeBlastRadius_HPAStillSPOF(t *testing.T) {
 		Edges: []models.BlastDependencyEdge{
 			{Source: svc, Target: dep, Type: "selects"},
 		},
-		NodeScores:   map[string]float64{depKey: 50},
-		NodeRisks:    map[string][]models.RiskIndicator{},
-		NodeReplicas: map[string]int{depKey: 1},
-		NodeHasHPA:   map[string]bool{depKey: true}, // HPA present
-		NodeHasPDB:   map[string]bool{},
-		NodeIngress:  map[string][]string{},
-		TotalWorkloads: 2,
-		BuiltAt:        time.Now().UnixMilli(),
-		Namespaces:     map[string]bool{"default": true},
+		NodeScores:      map[string]float64{depKey: 50},
+		NodeRisks:       map[string][]models.RiskIndicator{},
+		NodeReplicas:    map[string]int{depKey: 2},
+		NodeHasHPA:      map[string]bool{depKey: true}, // HPA present
+		NodeHasPDB:      map[string]bool{},
+		NodeIngress:     map[string][]string{},
+		NodeMaxReplicas: map[string]int32{depKey: 10}, // real headroom
+		TotalWorkloads:  2,
+		BuiltAt:         time.Now().UnixMilli(),
+		Namespaces:      map[string]bool{"default": true},
 	}
 
 	result, err := snap.ComputeBlastRadius(dep)
 	require.NoError(t, err)
-	// New scoring model: HPA is protective — presence of HPA means not SPOF
-	assert.False(t, result.IsSPOF, "Deployment with HPA should not be SPOF (HPA provides auto-scaling)")
+	assert.False(t, result.IsSPOF, "a 2-replica Deployment with HPA headroom should not be SPOF (HPA can absorb the load of losing one of its replicas)")
 }

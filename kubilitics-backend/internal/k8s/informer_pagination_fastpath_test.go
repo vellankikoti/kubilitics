@@ -281,14 +281,18 @@ func TestListFromCacheWithPagination_FastPath_ConcurrentRequestsNoRace(t *testin
 	wg.Wait()
 }
 
-func TestListFromCacheWithPagination_SlowPath_StillWorksForExoticSortKeys(t *testing.T) {
+func TestListFromCacheWithPagination_SlowPath_StillWorksForTrulyUncoveredSortKeys(t *testing.T) {
 	im := newTestInformerManagerWithPods(30)
 
-	// "restarts" is not one of the fast-path keys — must still hit the
-	// original unstructured-conversion path and return correct results.
-	result, ok := im.ListFromCacheWithPagination("pods", "", "", "restarts", "asc", 0, 30)
+	// "restarts" was moved onto the fast path in the 2026-12-05 extension
+	// (see informer_pagination_fastpath_extended_test.go) — this test now
+	// uses a sort key genuinely absent from both the fast-path switch in
+	// ListFromCacheWithPagination and extractTypedSortField, to keep real
+	// coverage of the original unstructured-conversion fallback itself,
+	// not just a key that happens to produce the same answer either way.
+	result, ok := im.ListFromCacheWithPagination("pods", "", "", "metadata.labels.unrecognized-key", "asc", 0, 30)
 	if !ok {
-		t.Fatal("expected cache hit for exotic sort key")
+		t.Fatal("expected cache hit for a sort key with no fast-path handling")
 	}
 	if len(result.Items) != 30 || result.Total != 30 {
 		t.Fatalf("expected all 30 items via slow path, got items=%d total=%d", len(result.Items), result.Total)

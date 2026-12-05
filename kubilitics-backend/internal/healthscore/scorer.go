@@ -1,3 +1,22 @@
+// Package healthscore computes a cluster's LIVE OPERATIONAL health: is
+// something broken RIGHT NOW (CrashLoopBackOff pods, OOMKilled
+// containers, NotReady nodes, event-driven instability). This answers
+// "is the cluster currently healthy," not "is it well-architected."
+//
+// This is a distinct concept from internal/intelligence/health, which
+// computes STRUCTURAL RESILIENCE POSTURE (SPOF density, PDB/HPA
+// coverage, redundancy, dependency depth) — "how resilient is this
+// namespace's architecture," entirely independent of current failure
+// state. A cluster can be operationally perfect right now
+// (healthscore: 100) while being structurally fragile (intelligence/
+// health: low) — e.g. a single-replica, no-PDB Deployment that simply
+// hasn't crashed yet. Both packages are correctly computationally
+// separate (confirmed via the Intelligence Phase 0 audit: no formula
+// blends them) — this comment exists because both are plausibly
+// surfaced to a user as "cluster health" with no other disambiguation,
+// a real confusion risk documented in docs/ai/KNOWN-ISSUES.md. Before
+// adding a new "health" concept anywhere in this codebase, check which
+// of these two questions it's actually answering.
 package healthscore
 
 import (
@@ -8,11 +27,11 @@ import (
 
 // ClusterState captures the live metrics needed by the scoring engine.
 type ClusterState struct {
-	TotalNodes    int `json:"total_nodes"`
-	ReadyNodes    int `json:"ready_nodes"`
-	DiskPressure  int `json:"disk_pressure"`
-	MemPressure   int `json:"mem_pressure"`
-	PIDPressure   int `json:"pid_pressure"`
+	TotalNodes   int `json:"total_nodes"`
+	ReadyNodes   int `json:"ready_nodes"`
+	DiskPressure int `json:"disk_pressure"`
+	MemPressure  int `json:"mem_pressure"`
+	PIDPressure  int `json:"pid_pressure"`
 
 	PodsRunning   int `json:"pods_running"`
 	PodsPending   int `json:"pods_pending"`
@@ -21,15 +40,15 @@ type ClusterState struct {
 	PodsCrashLoop int `json:"pods_crash_loop"`
 	PodsOOMKilled int `json:"pods_oom_killed"`
 
-	DeploymentsTotal        int `json:"deployments_total"`
-	DeploymentsAvailable    int `json:"deployments_available"`
-	DeploymentsProgressing  int `json:"deployments_progressing"`
-	DeploymentsUnavailable  int `json:"deployments_unavailable"`
+	DeploymentsTotal       int `json:"deployments_total"`
+	DeploymentsAvailable   int `json:"deployments_available"`
+	DeploymentsProgressing int `json:"deployments_progressing"`
+	DeploymentsUnavailable int `json:"deployments_unavailable"`
 
-	DaemonSetsTotal    int `json:"daemonsets_total"`
-	DaemonSetsReady    int `json:"daemonsets_ready"`
-	StatefulSetsTotal  int `json:"statefulsets_total"`
-	StatefulSetsReady  int `json:"statefulsets_ready"`
+	DaemonSetsTotal   int `json:"daemonsets_total"`
+	DaemonSetsReady   int `json:"daemonsets_ready"`
+	StatefulSetsTotal int `json:"statefulsets_total"`
+	StatefulSetsReady int `json:"statefulsets_ready"`
 
 	TotalRestarts  int `json:"total_restarts"`
 	WarningEvents  int `json:"warning_events"`

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kubilitics/kubilitics-backend/internal/graph"
+	"github.com/kubilitics/kubilitics-backend/internal/intelligence/health"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
 	"sigs.k8s.io/yaml"
 )
@@ -61,7 +62,7 @@ func (e *Engine) AnalyzeManifest(manifest string, snap *graph.GraphSnapshot) (*P
 	}
 
 	var totalBlastScore float64
-	healthBefore := computeSimpleHealthScore(snap)
+	healthBefore := health.ComputeHealthReport("preview", health.NewSnapshotAdapter(snap)).Score
 	healthAfter := healthBefore
 
 	for _, res := range resources {
@@ -178,15 +179,25 @@ func (e *Engine) detectSPOFChanges(
 
 	// If manifest sets replicas to 1 for a workload, flag as potential new SPOF.
 	if res.Spec.Replicas != nil && *res.Spec.Replicas == 1 {
-		// Check if it was previously not a SPOF (had replicas > 1).
-		if prevReplicas, ok := snap.NodeReplicas[key]; ok && prevReplicas > 1 {
-			result.NewSPOFs = append(result.NewSPOFs, ResourceRef{
-				Kind:      kind,
-				Name:      name,
-				Namespace: namespace,
-			})
-		} else if !ok {
-			// New resource with 1 replica that has dependents-to-be — flag it.
+		if _, existedBefore := snap.NodeReplicas[key]; existedBefore {
+			// Existing resource dropping to 1 replica: only a real new SPOF
+			// if it actually has dependents and no autoscaler — matching the
+			// canonical IsSPOF rule, instead of flagging on replica count
+			// alone (which used to warn even for isolated, HPA-backed
+			// resources with zero consumers).
+			prevReplicas := snap.NodeReplicas[key]
+			if prevReplicas > 1 && !snap.NodeHasHPA[key] && len(snap.Reverse[key]) > 0 {
+				result.NewSPOFs = append(result.NewSPOFs, ResourceRef{
+					Kind:      kind,
+					Name:      name,
+					Namespace: namespace,
+				})
+			}
+		} else {
+			// Brand new resource: it has no dependents yet in the live graph
+			// by definition, so fan-in can't be checked — flag it anyway as
+			// a preview-time heuristic warning about introducing a risky
+			// pattern, same as before.
 			result.NewSPOFs = append(result.NewSPOFs, ResourceRef{
 				Kind:      kind,
 				Name:      name,
@@ -197,16 +208,12 @@ func (e *Engine) detectSPOFChanges(
 
 	// If manifest increases replicas from 1 to N > 1, removed SPOF.
 	if res.Spec.Replicas != nil && *res.Spec.Replicas > 1 {
-		if prevReplicas, ok := snap.NodeReplicas[key]; ok && prevReplicas <= 1 {
-			fanIn := len(snap.Reverse[key])
-			hasHPA := snap.NodeHasHPA[key]
-			if !hasHPA && fanIn > 0 {
-				result.RemovedSPOFs = append(result.RemovedSPOFs, ResourceRef{
-					Kind:      kind,
-					Name:      name,
-					Namespace: namespace,
-				})
-			}
+		if prevReplicas, ok := snap.NodeReplicas[key]; ok && prevReplicas <= 1 && snap.IsSPOF(key) {
+			result.RemovedSPOFs = append(result.RemovedSPOFs, ResourceRef{
+				Kind:      kind,
+				Name:      name,
+				Namespace: namespace,
+			})
 		}
 	}
 }
@@ -296,68 +303,6 @@ func parseMultiDocYAML(manifest string) ([]parsedResource, error) {
 	}
 
 	return resources, nil
-}
-
-// computeSimpleHealthScore derives a rough 0-100 health score from the snapshot.
-// In a full implementation this would use the intelligence/health scorer; here we
-// compute a lightweight approximation based on SPOF density and PDB coverage.
-func computeSimpleHealthScore(snap *graph.GraphSnapshot) float64 {
-	if snap.TotalWorkloads == 0 {
-		return 100
-	}
-
-	spofCount := 0
-	pdbCount := 0
-	hpaCount := 0
-
-	for key := range snap.Nodes {
-		replicas := snap.NodeReplicas[key]
-		fanIn := len(snap.Reverse[key])
-		hasHPA := snap.NodeHasHPA[key]
-		hasPDB := snap.NodeHasPDB[key]
-
-		if replicas <= 1 && !hasHPA && fanIn > 0 {
-			spofCount++
-		}
-		if hasPDB {
-			pdbCount++
-		}
-		if hasHPA {
-			hpaCount++
-		}
-	}
-
-	total := float64(snap.TotalWorkloads)
-
-	// SPOF density (25% weight): 1 - spofCount/total
-	spofDensity := 1.0 - float64(spofCount)/total
-	if spofDensity < 0 {
-		spofDensity = 0
-	}
-
-	// PDB coverage (25% weight)
-	pdbCoverage := float64(pdbCount) / total
-	if pdbCoverage > 1 {
-		pdbCoverage = 1
-	}
-
-	// HPA coverage (20% weight)
-	hpaCoverage := float64(hpaCount) / total
-	if hpaCoverage > 1 {
-		hpaCoverage = 1
-	}
-
-	// Base health (30% weight) — assume decent health
-	baseHealth := 0.7
-
-	score := (spofDensity*25 + pdbCoverage*25 + hpaCoverage*20 + baseHealth*30)
-	if score > 100 {
-		score = 100
-	}
-	if score < 0 {
-		score = 0
-	}
-	return score
 }
 
 // blastRadiusLevel maps a numeric score to a level string.
