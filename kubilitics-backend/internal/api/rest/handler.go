@@ -123,6 +123,25 @@ var clusterSummaryTimeout = 20 * time.Second
 // clusterSummaryTimeout above.
 var liveListTimeout = 4 * time.Second
 
+// errCacheNotYetSynced is tracked (via trackErr) in buildClusterSummary's
+// fan-out for an informer-tracked resource kind whose cache isn't warm yet
+// WHILE an informer manager genuinely exists for this cluster — meaning a
+// background sync is already running and will fill this kind in on its
+// own, so no live API round trip is attempted for it at all. This is a
+// stability fix, not a tuning fix: liveListTimeout (above) bounds how long
+// a live fallback may take; this removes the live fallback entirely for
+// the ~24 of ~30 kinds that have a cache, so a cold connection's response
+// time no longer depends on the cluster's network latency in the first
+// place — true independent of how slow or fast that link is, not just
+// "fast enough most of the time". See docs/ai/KNOWN-ISSUES.md's
+// architecture-level slow-connect follow-up for the full reasoning.
+// The 6 kinds with no cache at all (EndpointSlice, LimitRange,
+// ResourceQuota, PriorityClass, Mutating/ValidatingWebhookConfiguration —
+// each marked "Not informer-tracked... always live" at its call site)
+// still use the bounded live call every time, since nothing else will
+// ever populate them.
+var errCacheNotYetSynced = errors.New("informer cache not yet synced for this resource kind")
+
 // topologyCacheKey builds a cache key from the request parameters.
 func topologyCacheKey(clusterID, mode, namespace string, depth int) string {
 	return clusterID + "|" + mode + "|" + namespace + "|" + strconv.Itoa(depth)
@@ -1271,6 +1290,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pods = &corev1.PodList{Items: cacheItemsAs[corev1.Pod](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1281,6 +1310,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("deployments"); ok {
 			deployments = &appsv1.DeploymentList{Items: cacheItemsAs[appsv1.Deployment](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1295,6 +1334,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			services = &corev1.ServiceList{Items: cacheItemsAs[corev1.Service](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1305,6 +1354,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("statefulsets"); ok {
 			statefulsets = &appsv1.StatefulSetList{Items: cacheItemsAs[appsv1.StatefulSet](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1319,6 +1378,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			replicasets = &appsv1.ReplicaSetList{Items: cacheItemsAs[appsv1.ReplicaSet](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1329,6 +1398,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("daemonsets"); ok {
 			daemonsets = &appsv1.DaemonSetList{Items: cacheItemsAs[appsv1.DaemonSet](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1343,6 +1422,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			jobs = &batchv1.JobList{Items: cacheItemsAs[batchv1.Job](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1353,6 +1442,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("cronjobs"); ok {
 			cronjobs = &batchv1.CronJobList{Items: cacheItemsAs[batchv1.CronJob](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1367,6 +1466,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			ingresses = &networkingv1.IngressList{Items: cacheItemsAs[networkingv1.Ingress](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1379,6 +1488,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			ingressClasses = &networkingv1.IngressClassList{Items: cacheItemsAs[networkingv1.IngressClass](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1389,6 +1508,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("endpoints"); ok {
 			endpoints = &corev1.EndpointsList{Items: cacheItemsAs[corev1.Endpoints](cached.Items)} //nolint:staticcheck // TODO: migrate to EndpointSlice (same as topology/v2)
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1412,6 +1541,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			networkPolicies = &networkingv1.NetworkPolicyList{Items: cacheItemsAs[networkingv1.NetworkPolicy](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1422,6 +1561,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("configmaps"); ok {
 			configmaps = &corev1.ConfigMapList{Items: cacheItemsAs[corev1.ConfigMap](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1436,6 +1585,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			secrets = &corev1.SecretList{Items: cacheItemsAs[corev1.Secret](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1446,6 +1605,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("persistentvolumes"); ok {
 			pvs = &corev1.PersistentVolumeList{Items: cacheItemsAs[corev1.PersistentVolume](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1460,6 +1629,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pvcs = &corev1.PersistentVolumeClaimList{Items: cacheItemsAs[corev1.PersistentVolumeClaim](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1470,6 +1649,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("storageclasses"); ok {
 			storageClasses = &storagev1.StorageClassList{Items: cacheItemsAs[storagev1.StorageClass](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1484,6 +1673,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			serviceAccounts = &corev1.ServiceAccountList{Items: cacheItemsAs[corev1.ServiceAccount](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1494,6 +1693,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("roles"); ok {
 			roles = &rbacv1.RoleList{Items: cacheItemsAs[rbacv1.Role](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1508,6 +1717,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			clusterRoles = &rbacv1.ClusterRoleList{Items: cacheItemsAs[rbacv1.ClusterRole](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1518,6 +1737,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("rolebindings"); ok {
 			roleBindings = &rbacv1.RoleBindingList{Items: cacheItemsAs[rbacv1.RoleBinding](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1532,6 +1761,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			clusterRoleBindings = &rbacv1.ClusterRoleBindingList{Items: cacheItemsAs[rbacv1.ClusterRoleBinding](cached.Items)}
 			return nil
 		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
@@ -1542,6 +1781,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("horizontalpodautoscalers"); ok {
 			hpas = &autoscalingv2.HorizontalPodAutoscalerList{Items: cacheItemsAs[autoscalingv2.HorizontalPodAutoscaler](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
@@ -1572,6 +1821,16 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	g.Go(func() error {
 		if cached, ok := cachedList("poddisruptionbudgets"); ok {
 			pdbs = &policyv1.PodDisruptionBudgetList{Items: cacheItemsAs[policyv1.PodDisruptionBudget](cached.Items)}
+			return nil
+		}
+		// Cache miss but an informer manager exists for this
+		// cluster: background sync (already running — see
+		// GetInformerManager's EnsureActive) will fill this in on
+		// its own. Do NOT block this request on a live round trip
+		// — that's what made first-connect summaries take minutes
+		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
+		if im != nil {
+			trackErr(errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)

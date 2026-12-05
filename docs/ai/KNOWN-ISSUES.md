@@ -592,3 +592,55 @@ at the next upstream release of the relevant tool.
   remains hard-capped at 5s server-side (`internal/service/
   cluster_service.go`'s `regCtx`), 20s client-side — confirmed by reading
   the code directly, not assumed. No fix needed there.
+
+- **Architecture-level fix (2026-12-05): the summary endpoint no longer
+  blocks on cluster network latency at all for cached resource kinds — a
+  stability fix, not a retuned timeout.** The two prior slow-connect
+  entries above (liveListTimeout, SyncProgress) made a cold connection's
+  worst case bounded and visible, but every poll still attempted a live
+  API round trip for every not-yet-synced kind — meaning response time
+  still depended on the cluster's network latency, just capped at 4s
+  instead of 20s. That's a tuned number, not a structural guarantee, and
+  the user explicitly asked for the latter: "a stable solution that works
+  anytime, not just tweaking."
+  The actual fix: `buildClusterSummary`'s fan-out now checks whether an
+  `InformerManager` exists for the cluster (`im != nil`) before ever
+  attempting a live fallback for the ~24 of ~30 kinds that have a cache.
+  If one exists, a cache miss means "not synced YET, but a background sync
+  is already running" (confirmed by reading `GetInformerManager`'s
+  `EnsureActive` lifecycle, `internal/service/cluster_service.go` —
+  informers start on first touch, independent of whether this particular
+  request waits for them) — so the live call is skipped entirely, the
+  field is left at its zero value, and `trackErr(errCacheNotYetSynced)`
+  keeps the existing partial-result contract (`failedListCalls` →
+  `HealthReason`) honest about it. Only the 6 kinds that have NO cache at
+  all (EndpointSlice, LimitRange, ResourceQuota, PriorityClass,
+  Mutating/ValidatingWebhookConfiguration) still make a live call every
+  time, bounded by `liveListTimeout` as before — there's nothing else that
+  would ever populate them.
+  Net effect: a brand-new connection's dashboard summary now returns
+  near-instantly regardless of how slow or fast the cluster's network
+  link is, with real counts filling in on subsequent polls as the
+  background sync (already running) catches up — exactly the Headlamp-
+  style "never block the UI on network latency" property, achieved
+  without replacing the eager ~26-kind fan-out architecture itself (a
+  materially larger, higher-risk rewrite that would need its own dedicated
+  session with a live cluster to validate against).
+  Regression test:
+  `handler_no_live_fallback_when_warming_test.go`'s
+  `TestBuildClusterSummary_SkipsLiveFallbackEntirelyWhenInformerManagerExistsButCold`
+  — uses a pods client that blocks forever if its List is ever called at
+  all (not merely slow), against a real, deliberately-unstarted
+  `InformerManager`, and asserts both that the request returns in well
+  under 1s AND that the blocking client's List was never invoked — proving
+  the live call is skipped outright, not just bounded. Confirmed existing
+  tests (`TestBuildClusterSummary_OneHungResourceTypeIsBoundedAndDoesNotCorruptOthers`,
+  the `liveListTimeout` test, the `SyncProgress` test) still pass unchanged
+  — they use a nil `InformerManager`, which correctly preserves the
+  original bounded-live-call behavior, confirming this change is additive,
+  not a regression of the prior two fixes. Full backend suite
+  (`go test ./...`) and `go vet ./...` clean.
+  Confirmed NOT affected: Fleet's overview path
+  (`internal/service/cluster_service.go`'s own `GetClusterSummary`) is a
+  completely separate implementation from `buildClusterSummary` — this
+  change has zero blast radius into Fleet.
