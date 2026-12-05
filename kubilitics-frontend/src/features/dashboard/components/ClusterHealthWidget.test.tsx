@@ -38,6 +38,15 @@ vi.mock('@/hooks/useClusterReachability', () => ({
   useClusterReachability: () => mockReachability(),
 }));
 
+// Used only to show "N/M resource caches ready" during the connecting
+// state. Defaults to no data in beforeEach below so every pre-existing
+// test (none of which exercises the connecting state's progress text) is
+// unaffected.
+const mockClusterSummary = vi.fn(() => ({ data: undefined }));
+vi.mock('@/hooks/useClusterSummary', () => ({
+  useClusterSummary: () => mockClusterSummary(),
+}));
+
 import { ClusterHealthWidget } from './ClusterHealthWidget';
 
 const baseHealthScore = {
@@ -153,5 +162,24 @@ describe('ClusterHealthWidget — reachability gate (cluster-connection-state)',
 
     expect(screen.getByText('Good State')).toBeInTheDocument();
     expect(screen.queryByText(/cluster unreachable/i)).not.toBeInTheDocument();
+  });
+
+  // 2026-12-05: the "Connecting…" spinner used to look identical whether
+  // the connection was slow-but-working or genuinely stuck — a real user
+  // complaint. Once the backend reports informer cache warm-up progress,
+  // this must show it instead of the bare spinner text.
+  it('shows real sync progress instead of a bare spinner while connecting, when the backend reports it', () => {
+    mockHealthScore.mockReturnValue({
+      score: 0, grade: 'F', status: 'critical',
+      breakdown: { podHealth: 0, nodeHealth: 0, workloadHealth: 0, stability: 0, eventHealth: 0 },
+      details: [], insight: '', isLoading: true, isError: false,
+    });
+    mockOverview.mockReturnValue({ data: undefined, isLoading: false, isError: false });
+    mockReachability.mockReturnValue({ status: 'connecting' });
+    mockClusterSummary.mockReturnValueOnce({ data: { informer_caches_synced: 18, informer_caches_total: 26 } });
+
+    render(<TooltipProvider><ClusterHealthWidget /></TooltipProvider>);
+
+    expect(screen.getByText(/18\/26 resource caches ready/i)).toBeInTheDocument();
   });
 });

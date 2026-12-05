@@ -550,3 +550,45 @@ at the next upstream release of the relevant tool.
   indicator instead of an undifferentiated spinner, or pre-warming
   informers at cluster-registration time instead of on first dashboard
   visit.
+
+- **Follow-up (2026-12-05): real informer-sync progress instead of an
+  undifferentiated "Connecting…" spinner.** The previous slow-connect fix
+  (above) bounds worst-case latency but doesn't tell the user anything
+  about what's actually happening during a brand-new connection's warm-up
+  — "Connecting…" looks identical whether the cluster is seconds away or
+  permanently stuck. `InformerManager` only ever exposed `HasSynced()`
+  (one all-or-nothing bool for the whole ~34-kind main factory) — no way
+  to report partial progress.
+  Added `InformerManager.SyncProgress() (synced, total int)`
+  (`internal/k8s/informer.go`), counting each registered informer's own
+  `HasSynced()`. Needed plumbing first: most `setupXInformer` functions
+  register their store directly (`im.stores["Kind"] =
+  informer.GetIndexer()`) rather than through the one shared helper
+  (`setupInformer`) — only 12 of ~34 kinds went through it. Added an
+  `informers map[string]cache.SharedIndexInformer` field alongside the
+  existing `stores` map, populated at the same ~34 call sites (one
+  mechanical, scripted change — `im.stores["Kind"] = ...` and
+  `im.informers["Kind"] = informer` always appear as a pair now).
+  Surfaced via two new fields on `models.ClusterSummary`
+  (`InformerCachesSynced`/`InformerCachesTotal`), populated in
+  `buildClusterSummary` right after the summary struct is built.
+  Frontend: `ClusterHealthWidget.tsx`'s "Connecting to cluster…" state now
+  reads `useClusterSummary` (same query `useHealthScore` already fetches
+  internally — React Query dedupes, no extra request) and shows
+  "Connecting to cluster… 18/26 resource caches ready" when the backend
+  reports progress, falling back to the bare spinner text otherwise.
+  Regression tests: `internal/k8s/informer_sync_progress_test.go` (4
+  cases: nil-manager, before-start, after-start-fully-synced, and that
+  both registration styles — shared helper and direct — count equally),
+  `internal/api/rest/handler_sync_progress_test.go` (end-to-end: a real
+  `InformerManager.Start()` against a fake clientset, asserting the HTTP
+  response carries matching synced/total), `ClusterHealthWidget.test.tsx`'s
+  new progress-text case. Full backend suite (`go test ./...`, plus
+  `-race` on the touched packages) and frontend (`tsc`/`eslint`/`vitest`)
+  clean.
+  Also used this investigation to re-verify the original Oct-10 P0
+  ("clicking an unreachable cluster froze the whole app") is still
+  correctly fixed and not regressed: `AddCluster`'s connection test
+  remains hard-capped at 5s server-side (`internal/service/
+  cluster_service.go`'s `regCtx`), 20s client-side — confirmed by reading
+  the code directly, not assumed. No fix needed there.

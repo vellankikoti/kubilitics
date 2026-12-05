@@ -42,6 +42,15 @@ type InformerManager struct {
 	// cache.MetaNamespaceIndexFunc} by default — GetIndexer() exposes that
 	// for O(1) namespace lookups via ByIndex; GetStore() would throw it away.
 	stores map[string]cache.Indexer
+	// informers holds the SAME informer objects stores' indexers came from,
+	// keyed identically — populated in the one shared choke point,
+	// setupInformer, so none of the ~34 setupXInformer call sites needed
+	// touching. Lets SyncProgress() report true per-kind sync status
+	// (each SharedIndexInformer's own HasSynced()) instead of only the
+	// single all-or-nothing `synced` flag below, which only becomes true
+	// once EVERY kind on the main factory has finished — see SyncProgress's
+	// doc comment for why that distinction matters to the UI.
+	informers map[string]cache.SharedIndexInformer
 	synced atomic.Bool // true after the MAIN factory's WaitForCacheSync succeeds
 	// crdFactory is a separate SharedInformerFactory for CustomResourceDefinition:
 	// apiextensions.k8s.io isn't part of kubernetes.Interface, so it needs its own
@@ -192,6 +201,7 @@ func NewInformerManager(client *Client) *InformerManager {
 		stopCh:    make(chan struct{}),
 		handlers:  make(map[string]ResourceEventHandler),
 		stores:    make(map[string]cache.Indexer),
+		informers: make(map[string]cache.SharedIndexInformer),
 		auxByKind: make(map[string]*auxInformerFactory),
 	}
 
@@ -628,6 +638,33 @@ func (im *InformerManager) retrySyncInBackground() {
 // (nil, false) for those kinds to force a direct API call.
 func (im *InformerManager) HasSynced() bool {
 	return im.synced.Load()
+}
+
+// SyncProgress reports how many of the main factory's informers have
+// completed their initial sync right now, out of how many are registered —
+// e.g. (18, 26) partway through a brand-new connection's warm-up. Unlike
+// HasSynced's single all-or-nothing bool, this lets the UI show real
+// progress ("18/26 resource caches ready") instead of an undifferentiated
+// spinner that looks identical whether the connection is slow-but-working
+// or genuinely stuck — a real user complaint (docs/ai/KNOWN-ISSUES.md's
+// slow-connect entry) about not being able to tell the two apart.
+// total is always len(im.informers), a constant for a given cluster/RBAC
+// scope (not every informer that COULD exist — see the clusterServesResources
+// version-gating elsewhere in this file for why a cluster's own API surface
+// can make that a smaller, legitimate number). Safe to call before Start();
+// an informer not yet started reports HasSynced()==false, same as one that
+// started but hasn't caught up yet — both correctly count as "not ready".
+func (im *InformerManager) SyncProgress() (synced int, total int) {
+	if im == nil {
+		return 0, 0
+	}
+	total = len(im.informers)
+	for _, inf := range im.informers {
+		if inf.HasSynced() {
+			synced++
+		}
+	}
+	return synced, total
 }
 
 // kindSynced reports whether the specific store key's backing informer has
@@ -1141,6 +1178,7 @@ func (im *InformerManager) GetStore(resourceType string) cache.Store {
 // keeping this change a pure addition.
 func (im *InformerManager) setupInformer(kind string, informer cache.SharedIndexInformer) {
 	im.stores[kind] = informer.GetIndexer()
+	im.informers[kind] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers[kind]; ok {
@@ -1164,6 +1202,7 @@ func (im *InformerManager) setupInformer(kind string, informer cache.SharedIndex
 func (im *InformerManager) setupPodInformer() {
 	informer := im.factory.Core().V1().Pods().Informer()
 	im.stores["Pod"] = informer.GetIndexer()
+	im.informers["Pod"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Pod"]; ok {
@@ -1187,6 +1226,7 @@ func (im *InformerManager) setupPodInformer() {
 func (im *InformerManager) setupServiceInformer() {
 	informer := im.factory.Core().V1().Services().Informer()
 	im.stores["Service"] = informer.GetIndexer()
+	im.informers["Service"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Service"]; ok {
@@ -1210,6 +1250,7 @@ func (im *InformerManager) setupServiceInformer() {
 func (im *InformerManager) setupDeploymentInformer() {
 	informer := im.factory.Apps().V1().Deployments().Informer()
 	im.stores["Deployment"] = informer.GetIndexer()
+	im.informers["Deployment"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Deployment"]; ok {
@@ -1233,6 +1274,7 @@ func (im *InformerManager) setupDeploymentInformer() {
 func (im *InformerManager) setupReplicaSetInformer() {
 	informer := im.factory.Apps().V1().ReplicaSets().Informer()
 	im.stores["ReplicaSet"] = informer.GetIndexer()
+	im.informers["ReplicaSet"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["ReplicaSet"]; ok {
@@ -1256,6 +1298,7 @@ func (im *InformerManager) setupReplicaSetInformer() {
 func (im *InformerManager) setupStatefulSetInformer() {
 	informer := im.factory.Apps().V1().StatefulSets().Informer()
 	im.stores["StatefulSet"] = informer.GetIndexer()
+	im.informers["StatefulSet"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["StatefulSet"]; ok {
@@ -1279,6 +1322,7 @@ func (im *InformerManager) setupStatefulSetInformer() {
 func (im *InformerManager) setupDaemonSetInformer() {
 	informer := im.factory.Apps().V1().DaemonSets().Informer()
 	im.stores["DaemonSet"] = informer.GetIndexer()
+	im.informers["DaemonSet"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["DaemonSet"]; ok {
@@ -1302,6 +1346,7 @@ func (im *InformerManager) setupDaemonSetInformer() {
 func (im *InformerManager) setupJobInformer() {
 	informer := im.factory.Batch().V1().Jobs().Informer()
 	im.stores["Job"] = informer.GetIndexer()
+	im.informers["Job"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Job"]; ok {
@@ -1325,6 +1370,7 @@ func (im *InformerManager) setupJobInformer() {
 func (im *InformerManager) setupCronJobInformer() {
 	informer := im.factory.Batch().V1().CronJobs().Informer()
 	im.stores["CronJob"] = informer.GetIndexer()
+	im.informers["CronJob"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["CronJob"]; ok {
@@ -1348,6 +1394,7 @@ func (im *InformerManager) setupCronJobInformer() {
 func (im *InformerManager) setupConfigMapInformer() {
 	informer := im.factory.Core().V1().ConfigMaps().Informer()
 	im.stores["ConfigMap"] = informer.GetIndexer()
+	im.informers["ConfigMap"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["ConfigMap"]; ok {
@@ -1371,6 +1418,7 @@ func (im *InformerManager) setupConfigMapInformer() {
 func (im *InformerManager) setupSecretInformer() {
 	informer := im.factory.Core().V1().Secrets().Informer()
 	im.stores["Secret"] = informer.GetIndexer()
+	im.informers["Secret"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Secret"]; ok {
@@ -1394,6 +1442,7 @@ func (im *InformerManager) setupSecretInformer() {
 func (im *InformerManager) setupNodeInformer() {
 	informer := im.factory.Core().V1().Nodes().Informer()
 	im.stores["Node"] = informer.GetIndexer()
+	im.informers["Node"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Node"]; ok {
@@ -1417,6 +1466,7 @@ func (im *InformerManager) setupNodeInformer() {
 func (im *InformerManager) setupNamespaceInformer() {
 	informer := im.factory.Core().V1().Namespaces().Informer()
 	im.stores["Namespace"] = informer.GetIndexer()
+	im.informers["Namespace"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Namespace"]; ok {
@@ -1440,6 +1490,7 @@ func (im *InformerManager) setupNamespaceInformer() {
 func (im *InformerManager) setupPersistentVolumeInformer() {
 	informer := im.factory.Core().V1().PersistentVolumes().Informer()
 	im.stores["PersistentVolume"] = informer.GetIndexer()
+	im.informers["PersistentVolume"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["PersistentVolume"]; ok {
@@ -1463,6 +1514,7 @@ func (im *InformerManager) setupPersistentVolumeInformer() {
 func (im *InformerManager) setupPersistentVolumeClaimInformer() {
 	informer := im.factory.Core().V1().PersistentVolumeClaims().Informer()
 	im.stores["PersistentVolumeClaim"] = informer.GetIndexer()
+	im.informers["PersistentVolumeClaim"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["PersistentVolumeClaim"]; ok {
@@ -1486,6 +1538,7 @@ func (im *InformerManager) setupPersistentVolumeClaimInformer() {
 func (im *InformerManager) setupServiceAccountInformer() {
 	informer := im.factory.Core().V1().ServiceAccounts().Informer()
 	im.stores["ServiceAccount"] = informer.GetIndexer()
+	im.informers["ServiceAccount"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["ServiceAccount"]; ok {
@@ -1509,6 +1562,7 @@ func (im *InformerManager) setupServiceAccountInformer() {
 func (im *InformerManager) setupEndpointsInformer() {
 	informer := im.factory.Core().V1().Endpoints().Informer()
 	im.stores["Endpoints"] = informer.GetIndexer()
+	im.informers["Endpoints"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Endpoints"]; ok {
@@ -1532,6 +1586,7 @@ func (im *InformerManager) setupEndpointsInformer() {
 func (im *InformerManager) setupEventInformer() {
 	informer := im.factory.Core().V1().Events().Informer()
 	im.stores["Event"] = informer.GetIndexer()
+	im.informers["Event"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Event"]; ok {
@@ -1555,6 +1610,7 @@ func (im *InformerManager) setupEventInformer() {
 func (im *InformerManager) setupIngressInformer() {
 	informer := im.factory.Networking().V1().Ingresses().Informer()
 	im.stores["Ingress"] = informer.GetIndexer()
+	im.informers["Ingress"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Ingress"]; ok {
@@ -1578,6 +1634,7 @@ func (im *InformerManager) setupIngressInformer() {
 func (im *InformerManager) setupIngressClassInformer() {
 	informer := im.factory.Networking().V1().IngressClasses().Informer()
 	im.stores["IngressClass"] = informer.GetIndexer()
+	im.informers["IngressClass"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["IngressClass"]; ok {
@@ -1601,6 +1658,7 @@ func (im *InformerManager) setupIngressClassInformer() {
 func (im *InformerManager) setupNetworkPolicyInformer() {
 	informer := im.factory.Networking().V1().NetworkPolicies().Informer()
 	im.stores["NetworkPolicy"] = informer.GetIndexer()
+	im.informers["NetworkPolicy"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["NetworkPolicy"]; ok {
@@ -1624,6 +1682,7 @@ func (im *InformerManager) setupNetworkPolicyInformer() {
 func (im *InformerManager) setupRoleInformer() {
 	informer := im.factory.Rbac().V1().Roles().Informer()
 	im.stores["Role"] = informer.GetIndexer()
+	im.informers["Role"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["Role"]; ok {
@@ -1647,6 +1706,7 @@ func (im *InformerManager) setupRoleInformer() {
 func (im *InformerManager) setupRoleBindingInformer() {
 	informer := im.factory.Rbac().V1().RoleBindings().Informer()
 	im.stores["RoleBinding"] = informer.GetIndexer()
+	im.informers["RoleBinding"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["RoleBinding"]; ok {
@@ -1670,6 +1730,7 @@ func (im *InformerManager) setupRoleBindingInformer() {
 func (im *InformerManager) setupClusterRoleInformer() {
 	informer := im.factory.Rbac().V1().ClusterRoles().Informer()
 	im.stores["ClusterRole"] = informer.GetIndexer()
+	im.informers["ClusterRole"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["ClusterRole"]; ok {
@@ -1693,6 +1754,7 @@ func (im *InformerManager) setupClusterRoleInformer() {
 func (im *InformerManager) setupClusterRoleBindingInformer() {
 	informer := im.factory.Rbac().V1().ClusterRoleBindings().Informer()
 	im.stores["ClusterRoleBinding"] = informer.GetIndexer()
+	im.informers["ClusterRoleBinding"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["ClusterRoleBinding"]; ok {
@@ -1716,6 +1778,7 @@ func (im *InformerManager) setupClusterRoleBindingInformer() {
 func (im *InformerManager) setupStorageClassInformer() {
 	informer := im.factory.Storage().V1().StorageClasses().Informer()
 	im.stores["StorageClass"] = informer.GetIndexer()
+	im.informers["StorageClass"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["StorageClass"]; ok {
@@ -1739,6 +1802,7 @@ func (im *InformerManager) setupStorageClassInformer() {
 func (im *InformerManager) setupHorizontalPodAutoscalerInformer() {
 	informer := im.factory.Autoscaling().V2().HorizontalPodAutoscalers().Informer()
 	im.stores["HorizontalPodAutoscaler"] = informer.GetIndexer()
+	im.informers["HorizontalPodAutoscaler"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["HorizontalPodAutoscaler"]; ok {
@@ -1762,6 +1826,7 @@ func (im *InformerManager) setupHorizontalPodAutoscalerInformer() {
 func (im *InformerManager) setupPodDisruptionBudgetInformer() {
 	informer := im.factory.Policy().V1().PodDisruptionBudgets().Informer()
 	im.stores["PodDisruptionBudget"] = informer.GetIndexer()
+	im.informers["PodDisruptionBudget"] = informer
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if handler, ok := im.handlers["PodDisruptionBudget"]; ok {
