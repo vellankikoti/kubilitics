@@ -27,6 +27,9 @@ func riskLevel(score float64) string {
 	}
 }
 
+// topFindingsLimit caps the cluster-wide resource-level Risk Register.
+const topFindingsLimit = 10
+
 // ComputeRiskRanking derives the namespace risk ranking from the health report
 // and enriches it with SPOF counts, blast radius data, and cross-NS dependency counts.
 func ComputeRiskRanking(clusterID string, data ClusterData, report *HealthReport) *RiskRanking {
@@ -34,7 +37,13 @@ func ComputeRiskRanking(clusterID string, data ClusterData, report *HealthReport
 	nsRisks := make([]NamespaceRisk, 0, len(report.Namespaces))
 
 	for _, nh := range report.Namespaces {
-		riskScore := 100.0 - nh.Score
+		// Max, not average: a namespace's risk is at least as bad as its
+		// worst resource's RPN criticality score — the same "worst case
+		// dominates" principle Feature 2 applied at the node level,
+		// carried up here. The old 100-nh.Score formula diluted a single
+		// catastrophic SPOF across all other (possibly healthy) workloads
+		// in the namespace via the 6-component weighted average.
+		riskScore := maxWorkloadCriticality(nh.Namespace, data)
 
 		// Count SPOFs in namespace.
 		workloads := data.GetWorkloadsInNamespace(nh.Namespace)
@@ -86,8 +95,84 @@ func ComputeRiskRanking(clusterID string, data ClusterData, report *HealthReport
 	return &RiskRanking{
 		ClusterID:   clusterID,
 		Namespaces:  nsRisks,
+		TopFindings: buildTopFindings(data),
 		GeneratedAt: time.Now(),
 	}
+}
+
+// maxWorkloadCriticality returns the highest RPN criticality score among
+// the workloads in the given namespace, or 0 if it has none. Using the max
+// (not an average) means one catastrophic resource correctly drives the
+// namespace's risk score regardless of how many healthy siblings it has.
+func maxWorkloadCriticality(ns string, data ClusterData) float64 {
+	scores := data.GetCriticalityScores()
+	var max float64
+	for _, w := range data.GetWorkloadsInNamespace(ns) {
+		if info, ok := scores[w.Key]; ok && info.Score > max {
+			max = info.Score
+		}
+	}
+	return max
+}
+
+// buildTopFindings builds the cluster-wide resource-level Risk Register:
+// the top workloads by RPN criticality score, each tied to a concrete
+// resource identity instead of a namespace bucket.
+func buildTopFindings(data ClusterData) []RankedFinding {
+	scores := data.GetCriticalityScores()
+	var findings []RankedFinding
+
+	for _, ns := range data.GetNamespaces() {
+		for _, w := range data.GetWorkloadsInNamespace(ns) {
+			info, ok := scores[w.Key]
+			if !ok {
+				continue
+			}
+			reasons := findingReasons(w, info)
+			if info.Score <= 0 && len(reasons) == 0 {
+				continue
+			}
+			findings = append(findings, RankedFinding{
+				ResourceKey: w.Key,
+				Kind:        w.Kind,
+				Namespace:   w.Namespace,
+				Name:        w.Name,
+				Score:       info.Score,
+				Level:       riskLevel(info.Score),
+				IsSPOF:      info.IsSPOF,
+				Reasons:     reasons,
+			})
+		}
+	}
+
+	sort.Slice(findings, func(i, j int) bool {
+		return findings[i].Score > findings[j].Score
+	})
+	if len(findings) > topFindingsLimit {
+		findings = findings[:topFindingsLimit]
+	}
+	if findings == nil {
+		return []RankedFinding{}
+	}
+	return findings
+}
+
+// findingReasons derives human-readable risk drivers for a single
+// workload from the same signals detectRisks/computeNamespaceHealth
+// already check — kept independent of graph.RiskIndicator's exact text,
+// consistent with this package's existing componentRiskDescription.
+func findingReasons(w WorkloadInfo, info CriticalityInfo) []string {
+	var reasons []string
+	if info.IsSPOF {
+		reasons = append(reasons, "Single point of failure — no redundancy if this resource fails")
+	}
+	if w.Replicas > 0 && !info.HasPDB {
+		reasons = append(reasons, "No PodDisruptionBudget")
+	}
+	if info.IsScalable && !info.HasHPA {
+		reasons = append(reasons, "No HorizontalPodAutoscaler")
+	}
+	return reasons
 }
 
 // buildTopRisks generates human-readable risk descriptions from the worst-scoring components.

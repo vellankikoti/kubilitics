@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	"github.com/kubilitics/kubilitics-backend/internal/graph"
 )
 
 // Detector builds a SPOF inventory from graph snapshot data.
@@ -32,6 +34,15 @@ type NodeInfo struct {
 	Replicas  int
 	HasPDB    bool
 	HasHPA    bool
+	// IsArticulationPoint mirrors GraphSnapshot.NodeArticulationPoint —
+	// the topological half of IsSPOF (no alternate path in the
+	// dependency graph, independent of replica count). Without this,
+	// determineSPOFReason/generateRemediations had no way to tell a
+	// genuine structural bridge apart from a capacity SPOF, and fell
+	// back to replica-based text that's nonsensical for non-workload
+	// kinds (ConfigMap/Secret/PVC/NetworkPolicy/Node always have
+	// Replicas=0, so 0<=1 always looked like "single replica").
+	IsArticulationPoint bool
 }
 
 // EdgeInfo represents a directed dependency edge.
@@ -63,7 +74,7 @@ func (d *Detector) Detect(input DetectInput) *SPOFInventory {
 		}
 
 		reason, reasonCode := determineSPOFReason(node, scoreInfo)
-		level := criticalityLevel(scoreInfo.Score)
+		level := graph.CriticalityLevel(scoreInfo.Score)
 		remediations := generateRemediations(node, scoreInfo)
 
 		items = append(items, SPOFItem{
@@ -119,6 +130,19 @@ func (d *Detector) Detect(input DetectInput) *SPOFInventory {
 // determineSPOFReason returns a human-readable reason and a machine-parseable
 // reason code explaining why a resource is classified as a SPOF.
 func determineSPOFReason(node NodeInfo, score ScoreInfo) (string, string) {
+	// Topological cause first: a genuine articulation point (no
+	// alternate path at all) is an independently severe, often more
+	// fundamental finding than low replica count — more replicas of
+	// the sole bridge still doesn't create an alternate path. This is
+	// also the ONLY correct reason for non-workload kinds
+	// (ConfigMap/Secret/PVC/NetworkPolicy/Node), which always have
+	// Replicas=0 and would otherwise fall into the replica-based
+	// branches below with a nonsensical "single replica" message.
+	if node.IsArticulationPoint {
+		return "No alternate path in the dependency graph — this resource structurally bridges otherwise-disconnected resources",
+			"topological-bridge"
+	}
+
 	// Most specific first: critical dependency hub.
 	if score.FanIn > 5 && node.Replicas <= 1 {
 		return fmt.Sprintf("Critical dependency hub with single replica \u2014 %d workloads depend on this", score.FanIn),
@@ -150,54 +174,58 @@ func generateRemediations(node NodeInfo, score ScoreInfo) []Remediation {
 		priority = "critical"
 	}
 
-	// 1. Scale up replicas.
-	if node.Replicas <= 1 {
+	// 0. Topological bridge: scale/HPA/PDB/topology-spread don't fix (or
+	// even apply to) a resource with no alternate graph path — more
+	// replicas of the sole bridge still doesn't create one.
+	if node.IsArticulationPoint {
 		rems = append(rems, Remediation{
-			Type:        "scale",
-			Description: "Increase replica count to at least 2 for redundancy",
+			Type:        "redundant-path",
+			Description: "Add an alternate path or redundant copy of this dependency so removing it doesn't disconnect dependent resources",
 			Priority:    priority,
 		})
 	}
 
-	// 2. Add HPA.
-	if !node.HasHPA {
+	// The remaining remediations assume a replica/scheduling concept
+	// that only workload kinds have (Deployment/StatefulSet/DaemonSet/
+	// ReplicaSet — anything getReplicaCountFromResources resolves).
+	// ConfigMap/Secret/PVC/NetworkPolicy/Node always have Replicas=0
+	// here and would otherwise get nonsensical "scale this ConfigMap"
+	// advice.
+	if node.Replicas > 0 {
+		// 1. Scale up replicas.
+		if node.Replicas <= 1 {
+			rems = append(rems, Remediation{
+				Type:        "scale",
+				Description: "Increase replica count to at least 2 for redundancy",
+				Priority:    priority,
+			})
+		}
+
+		// 2. Add HPA.
+		if !node.HasHPA {
+			rems = append(rems, Remediation{
+				Type:        "hpa",
+				Description: "Add a HorizontalPodAutoscaler to scale automatically under load",
+				Priority:    "high",
+			})
+		}
+
+		// 3. Add PDB.
+		if !node.HasPDB {
+			rems = append(rems, Remediation{
+				Type:        "pdb",
+				Description: "Add a PodDisruptionBudget to protect against voluntary disruptions (node drains, upgrades)",
+				Priority:    "high",
+			})
+		}
+
+		// 4. Topology spread (recommended for workload SPOFs).
 		rems = append(rems, Remediation{
-			Type:        "hpa",
-			Description: "Add a HorizontalPodAutoscaler to scale automatically under load",
-			Priority:    "high",
+			Type:        "topology-spread",
+			Description: "Configure topology spread constraints to distribute pods across failure domains",
+			Priority:    "medium",
 		})
 	}
-
-	// 3. Add PDB.
-	if !node.HasPDB {
-		rems = append(rems, Remediation{
-			Type:        "pdb",
-			Description: "Add a PodDisruptionBudget to protect against voluntary disruptions (node drains, upgrades)",
-			Priority:    "high",
-		})
-	}
-
-	// 4. Topology spread (always recommended for SPOFs).
-	rems = append(rems, Remediation{
-		Type:        "topology-spread",
-		Description: "Configure topology spread constraints to distribute pods across failure domains",
-		Priority:    "medium",
-	})
 
 	return rems
-}
-
-// criticalityLevel maps a numeric score (0-100) to a human-readable level.
-// This mirrors graph.criticalityLevel so the SPOF package is self-contained.
-func criticalityLevel(score float64) string {
-	switch {
-	case score >= 75:
-		return "critical"
-	case score >= 50:
-		return "high"
-	case score >= 25:
-		return "medium"
-	default:
-		return "low"
-	}
 }

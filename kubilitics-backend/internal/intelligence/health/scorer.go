@@ -1,3 +1,22 @@
+// Package health computes a cluster's STRUCTURAL RESILIENCE POSTURE:
+// how well-architected is this namespace (SPOF density, PDB/HPA
+// coverage, redundancy, dependency depth), entirely independent of
+// current failure state. This answers "how resilient is the
+// architecture," not "is anything broken right now."
+//
+// This is a distinct concept from internal/healthscore, which computes
+// LIVE OPERATIONAL health (CrashLoopBackOff, OOMKilled, NotReady nodes
+// — is something broken right now). A namespace can be structurally
+// excellent (this package: 100) while a specific pod is actively
+// crash-looping (healthscore: degraded), or vice versa — a
+// single-replica, no-PDB Deployment that simply hasn't failed yet.
+// Both packages are correctly computationally separate (confirmed via
+// the Intelligence Phase 0 audit: no formula blends them) — this
+// comment exists because both are plausibly surfaced to a user as
+// "cluster health" with no other disambiguation, a real confusion risk
+// documented in docs/ai/KNOWN-ISSUES.md. Before adding a new "health"
+// concept anywhere in this codebase, check which of these two
+// questions it's actually answering.
 package health
 
 import (
@@ -7,13 +26,13 @@ import (
 
 // Component weights for the structural health score.
 const (
-	weightSPOFDensity    = 0.25
-	weightPDBCoverage    = 0.20
-	weightHPACoverage    = 0.15
-	weightRedundancy     = 0.20
-	weightDepDepth       = 0.10
-	weightCrossNSRisk    = 0.10
-	maxPossibleDepth     = 10
+	weightSPOFDensity = 0.25
+	weightPDBCoverage = 0.20
+	weightHPACoverage = 0.15
+	weightRedundancy  = 0.20
+	weightDepDepth    = 0.10
+	weightCrossNSRisk = 0.10
+	maxPossibleDepth  = 10
 )
 
 // Health level thresholds.

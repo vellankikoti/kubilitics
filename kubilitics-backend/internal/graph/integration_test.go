@@ -37,10 +37,14 @@ func buildSnapshotScenario1() *GraphSnapshot {
 	snap.Nodes[pod3Key] = pod3
 	snap.Nodes[svcKey] = svc
 
-	// Pod owners: all 3 pods owned by the Deployment
-	snap.PodOwners[pod1Key] = depKey
-	snap.PodOwners[pod2Key] = depKey
-	snap.PodOwners[pod3Key] = depKey
+	// Pod owners: all 3 pods owned by the Deployment. PodOwners is keyed by
+	// "namespace/name" (no Kind prefix) in production — matching that here
+	// rather than using the refKey format is what makes this fixture
+	// exercise the real resolvePodOwnerKey path, not a format that never
+	// occurs outside hand-built tests.
+	snap.PodOwners[pod1.Namespace+"/"+pod1.Name] = depKey
+	snap.PodOwners[pod2.Namespace+"/"+pod2.Name] = depKey
+	snap.PodOwners[pod3.Namespace+"/"+pod3.Name] = depKey
 
 	// Replicas
 	snap.NodeReplicas[depKey] = 3
@@ -109,8 +113,9 @@ func buildSnapshotScenario2() *GraphSnapshot {
 	snap.Nodes[podKey] = pod
 	snap.Nodes[svcKey] = svc
 
-	// Pod owners: 1 pod owned by the Deployment
-	snap.PodOwners[podKey] = depKey
+	// Pod owners: 1 pod owned by the Deployment (see scenario1's comment on
+	// PodOwners' "namespace/name" key format)
+	snap.PodOwners[pod.Namespace+"/"+pod.Name] = depKey
 
 	// Replicas: single replica
 	snap.NodeReplicas[depKey] = 1
@@ -224,7 +229,7 @@ func buildSnapshotScenarioIngress() *GraphSnapshot {
 	snap.Nodes[svcKey] = svc
 	snap.Nodes[ingKey] = ing
 
-	snap.PodOwners[podKey] = depKey
+	snap.PodOwners[pod.Namespace+"/"+pod.Name] = depKey
 	snap.NodeReplicas[depKey] = 1
 
 	snap.ServiceEndpoints[svcKey] = []corev1.EndpointAddress{
@@ -278,7 +283,7 @@ func buildSnapshotScenarioStatefulSet() *GraphSnapshot {
 	snap.Nodes[podKey] = pod
 	snap.Nodes[svcKey] = svc
 
-	snap.PodOwners[podKey] = stsKey
+	snap.PodOwners[pod.Namespace+"/"+pod.Name] = stsKey
 	snap.NodeReplicas[stsKey] = 1
 
 	snap.ServiceEndpoints[svcKey] = []corev1.EndpointAddress{
@@ -344,6 +349,18 @@ func TestScenario_IngressLosingBackend(t *testing.T) {
 // workloads within it and reports non-zero affected resources.
 func TestScenario_NamespaceDeletion(t *testing.T) {
 	snap := buildSnapshotScenario1()
+	// This hand-built fixture skips BuildSnapshot, which is what normally
+	// populates NodeRisks for every node in production — set it directly
+	// here (hasHPA=false, hasPDB=false matches the fixture's zero-value
+	// defaults) so this test actually exercises risk-indicator aggregation
+	// instead of trivially passing on an always-empty map.
+	depKey := refKey(models.ResourceRef{Kind: "Deployment", Namespace: "default", Name: "app"})
+	_, risks := ScoreNode(NodeScoreInput{
+		Key: depKey, Kind: "Deployment", Replicas: snap.NodeReplicas[depKey],
+		FanIn: len(snap.Reverse[depKey]), Forward: snap.Forward, Reverse: snap.Reverse,
+	})
+	snap.NodeRisks[depKey] = risks
+
 	ns := models.ResourceRef{Kind: "Namespace", Namespace: "", Name: "default"}
 	result, err := snap.ComputeBlastRadiusWithMode(ns, FailureModeNamespaceDeletion)
 	require.NoError(t, err)
@@ -351,6 +368,12 @@ func TestScenario_NamespaceDeletion(t *testing.T) {
 
 	assert.Equal(t, FailureModeNamespaceDeletion, result.FailureMode)
 	assert.Greater(t, result.TotalAffected, 0)
+
+	// RiskIndicators/DependencyChain used to be hardcoded empty for this
+	// failure mode while the single-resource path populated them — fixed
+	// as part of the scoring-consolidation cross-mode parity work.
+	assert.NotEmpty(t, result.RiskIndicators, "namespace deletion should aggregate per-workload risk indicators (e.g. no-PDB/no-HPA), not report none")
+	assert.NotEmpty(t, result.DependencyChain, "namespace deletion should aggregate per-workload dependency-chain edges")
 }
 
 // TestScenario_StatefulSetFailure tests that deleting a StatefulSet causes its
@@ -384,7 +407,7 @@ func TestScenario_ControlPlaneComponent(t *testing.T) {
 
 	snap.Nodes[refKey(apiserver)] = apiserver
 	snap.Nodes[refKey(pod)] = pod
-	snap.PodOwners[refKey(pod)] = refKey(apiserver)
+	snap.PodOwners[pod.Namespace+"/"+pod.Name] = refKey(apiserver)
 	snap.NodeReplicas[refKey(apiserver)] = 1
 	snap.TotalWorkloads = 1
 	snap.BuiltAt = time.Now().UnixMilli()
@@ -417,4 +440,12 @@ func TestScenario_NodeDrain(t *testing.T) {
 
 	assert.Equal(t, FailureModeNodeDrain, result.FailureMode)
 	assert.Equal(t, 2, result.TotalAffected, "should lose 2 pods on worker-1")
+
+	// RiskIndicators/DependencyChain used to be hardcoded empty, and
+	// CriticalityScore substituted BlastRadiusPct as a proxy instead of a
+	// real per-resource score — fixed as part of the scoring-consolidation
+	// cross-mode parity work.
+	assert.NotEmpty(t, result.RiskIndicators, "node drain should report risk indicators for the affected workload (e.g. no-PDB/no-HPA)")
+	assert.NotEmpty(t, result.DependencyChain, "node drain should report dependency-chain edges among the affected workload/pods")
+	assert.Greater(t, result.CriticalityScore, 0.0, "node drain criticality should come from the real per-resource score, not stay at the blast-radius-percent proxy")
 }

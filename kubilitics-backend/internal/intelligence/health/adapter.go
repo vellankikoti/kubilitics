@@ -61,8 +61,6 @@ func (a *SnapshotAdapter) GetWorkloadsInNamespace(ns string) []WorkloadInfo {
 		replicas := a.snap.NodeReplicas[key]
 		hasHPA := a.snap.NodeHasHPA[key]
 		hasPDB := a.snap.NodeHasPDB[key]
-		fanIn := len(a.snap.Reverse[key])
-		isSPOF := replicas <= 1 && !hasHPA && fanIn > 0
 
 		workloads = append(workloads, WorkloadInfo{
 			Key:        key,
@@ -70,7 +68,7 @@ func (a *SnapshotAdapter) GetWorkloadsInNamespace(ns string) []WorkloadInfo {
 			Name:       ref.Name,
 			Namespace:  ref.Namespace,
 			Replicas:   replicas,
-			IsSPOF:     isSPOF,
+			IsSPOF:     a.snap.IsSPOF(key),
 			HasHPA:     hasHPA,
 			HasPDB:     hasPDB,
 			IsScalable: scalableKinds[ref.Kind],
@@ -89,12 +87,11 @@ func (a *SnapshotAdapter) GetCriticalityScores() map[string]CriticalityInfo {
 		hasHPA := a.snap.NodeHasHPA[key]
 		hasPDB := a.snap.NodeHasPDB[key]
 		fanIn := len(a.snap.Reverse[key])
-		isSPOF := replicas <= 1 && !hasHPA && fanIn > 0
 
 		scores[key] = CriticalityInfo{
 			Score:      score,
 			FanIn:      fanIn,
-			IsSPOF:     isSPOF,
+			IsSPOF:     a.snap.IsSPOF(key),
 			HasHPA:     hasHPA,
 			HasPDB:     hasPDB,
 			Replicas:   replicas,

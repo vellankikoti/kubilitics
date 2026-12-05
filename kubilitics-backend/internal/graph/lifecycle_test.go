@@ -3,12 +3,25 @@ package graph
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 // ─── Verification pass (docs/INFORMER-LIFECYCLE-IMPLEMENTATION.md
 // "Verification Pass" section): regression tests for the newly-added
@@ -273,5 +286,79 @@ func TestEngineLifecycleManager_EnsureActiveRacesRemoval_NeverHalfState(t *testi
 		if removed && engine != nil {
 			t.Fatalf("iteration %d: half-state — removed but engine != nil", i)
 		}
+	}
+}
+
+// TestClusterGraphEngine_Start_RBACForbiddenKindDoesNotHangForever proves
+// the Intelligence Phase 0 P1 fix: before this fix, a resource kind whose
+// informer could never sync (most commonly 403 Forbidden from a
+// restrictive RBAC role) meant WaitForCacheSync(ctx.Done()) blocked
+// until Stop() — rebuild() never ran, Status().Ready stayed permanently
+// false, with zero diagnostic signal anywhere about why. This test
+// poisons Secrets' list reactor to always fail, so that informer can
+// never sync, and asserts the engine still becomes ready (serving the
+// other kinds that did sync) within a short, test-scoped timeout, with
+// a specific error naming the failed kind.
+func TestClusterGraphEngine_Start_RBACForbiddenKindDoesNotHangForever(t *testing.T) {
+	// Seed a Pod that CAN sync, so a non-empty, ready snapshot (Ready =
+	// len(Nodes) > 0) is actually possible — proving the engine serves
+	// the kinds that did sync, not just that it technically "completed."
+	cs := k8sfake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "default"},
+	})
+	cs.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", fmt.Errorf("RBAC denied"))
+	})
+
+	engine := NewClusterGraphEngine("test-cluster", cs, discardLogger())
+	// Set on this specific engine instance, before Start() — race-free
+	// (a plain write happens-before the goroutine Start() launches),
+	// unlike mutating a shared package-level var: an earlier test's
+	// Start()-spawned goroutine isn't guaranteed to be joined when that
+	// test function returns, so it could still be reading a shared var
+	// concurrently with this test's write to it (caught by -race).
+	engine.syncTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for engine.Status().Error == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("engine never surfaced a sync error — the RBAC-forbidden kind should have been detected within engine.syncTimeout")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	status := engine.Status()
+	if !strings.Contains(status.Error, "Secret") {
+		t.Errorf("expected the sync error to name the forbidden Secret kind, got: %q", status.Error)
+	}
+	if !status.Ready {
+		t.Error("the engine should still become ready (serving the resource kinds that DID sync) rather than freezing entirely because one kind was forbidden")
+	}
+}
+
+// TestClusterGraphEngine_Start_HappyPathLeavesNoError is the explicit
+// non-regression pin: when everything syncs normally, Status().Error
+// must stay empty, exactly as before this fix.
+func TestClusterGraphEngine_Start_HappyPathLeavesNoError(t *testing.T) {
+	cs := k8sfake.NewSimpleClientset()
+	engine := NewClusterGraphEngine("test-cluster-happy", cs, discardLogger())
+	engine.syncTimeout = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.Start(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for engine.Status().RebuildCount == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("engine never completed an initial rebuild")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if status := engine.Status(); status.Error != "" {
+		t.Errorf("expected no error on the happy path, got: %q", status.Error)
 	}
 }

@@ -44,8 +44,22 @@ type NamespaceRisk struct {
 // RiskRanking is the cluster-wide namespace risk ranking, sorted by risk score descending.
 type RiskRanking struct {
 	ClusterID   string          `json:"cluster_id"`
-	Namespaces  []NamespaceRisk `json:"namespaces"` // sorted by risk_score descending
+	Namespaces  []NamespaceRisk `json:"namespaces"`   // sorted by risk_score descending
+	TopFindings []RankedFinding `json:"top_findings"` // top resources cluster-wide by criticality score
 	GeneratedAt time.Time       `json:"generated_at"`
+}
+
+// RankedFinding is a single concrete, resource-identified risk finding —
+// the resource-level counterpart to NamespaceRisk's namespace-level view.
+type RankedFinding struct {
+	ResourceKey string   `json:"resource_key"` // "Kind/Namespace/Name"
+	Kind        string   `json:"kind"`
+	Namespace   string   `json:"namespace"`
+	Name        string   `json:"name"`
+	Score       float64  `json:"score"` // the resource's own RPN criticality score
+	Level       string   `json:"level"`
+	IsSPOF      bool     `json:"is_spof"`
+	Reasons     []string `json:"reasons"` // human-readable drivers, e.g. "Single point of failure"
 }
 
 // WorkloadInfo describes a single workload for health scoring purposes.

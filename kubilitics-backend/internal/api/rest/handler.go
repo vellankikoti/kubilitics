@@ -683,6 +683,10 @@ func SetupRoutes(router *mux.Router, h *Handler) {
 	router.Handle("/clusters/{clusterId}/resources/storageclasses/pv-counts", h.wrapWithRBAC(h.GetStorageClassPVCounts, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/namespaces/counts", h.wrapWithRBAC(h.GetNamespaceCounts, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/serviceaccounts/token-counts", h.wrapWithRBAC(h.GetServiceAccountTokenCounts, auth.RoleViewer)).Methods("GET")
+	router.Handle("/clusters/{clusterId}/resources/pods/counts-by-node", h.wrapWithRBAC(h.GetPodCountsByNode, auth.RoleViewer)).Methods("GET")
+	router.Handle("/clusters/{clusterId}/resources/configmaps/stats", h.wrapWithRBAC(h.GetConfigMapStats, auth.RoleViewer)).Methods("GET")
+	router.Handle("/clusters/{clusterId}/resources/secrets/stats", h.wrapWithRBAC(h.GetSecretStats, auth.RoleViewer)).Methods("GET")
+	router.Handle("/clusters/{clusterId}/resources/persistentvolumeclaims/stats", h.wrapWithRBAC(h.GetPVCStats, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/{kind}/{namespace}/{name}", h.wrapWithRBAC(h.GetResource, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/{kind}/{namespace}/{name}", h.wrapWithRBAC(h.PatchResource, auth.RoleOperator)).Methods("PATCH")
 	router.Handle("/clusters/{clusterId}/resources/{kind}/{namespace}/{name}", h.wrapWithRBAC(h.DeleteResource, auth.RoleOperator)).Methods("DELETE")
@@ -1108,7 +1112,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	//
 	// Perf: both kinds are informer-tracked (Headlamp/Lens model) — a warm
 	// cache answers in <1ms instead of a live round-trip to the API server.
-	// Nodes stay typed (computeClusterHealth below needs Status.Conditions);
+	// Nodes stay typed (computeLiveOperationalHealth below needs Status.Conditions);
 	// namespaces only need a count, so the unstructured cache form is used
 	// directly without a conversion pass.
 	im := h.clusterService.GetInformerManager(clusterID)
@@ -2221,7 +2225,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	}
 
 	// Compute cluster health from actual resource states
-	healthResult := computeClusterHealth(nodes, pods, deployments)
+	healthResult := computeLiveOperationalHealth(nodes, pods, deployments)
 
 	summary := &models.ClusterSummary{
 		ID:               clusterID,
@@ -2293,9 +2297,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	return summary, nil
 }
 
-// computeClusterHealth builds a ClusterState from raw K8s list data and delegates
-// to the enterprise healthscore.Score() engine.
-func computeClusterHealth(nodes *corev1.NodeList, pods *corev1.PodList, deployments *appsv1.DeploymentList) *healthscore.HealthResult {
+// computeLiveOperationalHealth builds a ClusterState from raw K8s list
+// data and delegates to healthscore.Score() — LIVE operational health
+// (is something broken right now), not the structural resilience
+// posture GetClusterHealth (intelligence/health.ComputeHealthReport)
+// computes elsewhere in this same file. See the package doc comments
+// on internal/healthscore and internal/intelligence/health for why
+// these are deliberately two different, non-interchangeable numbers.
+func computeLiveOperationalHealth(nodes *corev1.NodeList, pods *corev1.PodList, deployments *appsv1.DeploymentList) *healthscore.HealthResult {
 	var state healthscore.ClusterState
 
 	// Nodes: count ready, disk/memory/PID pressure
@@ -2729,7 +2738,11 @@ func (h *Handler) GetTopologyV2Traffic(w http.ResponseWriter, r *http.Request) {
 	bundle, _ := topologyv2.CollectFromClient(ctx, client, namespace, h.clusterService.GetInformerManager(clusterID))
 
 	trafficEdges := topologyv2builder.InferTraffic(resp.Nodes, resp.Edges, bundle)
-	criticalityScores := topologyv2builder.ScoreNodes(resp.Nodes, resp.Edges)
+	var snap *graph.GraphSnapshot
+	if engine := h.getGraphEngine(clusterID); engine != nil && engine.Status().Ready {
+		snap = engine.Snapshot()
+	}
+	criticalityScores := topologyv2builder.ScoreNodesFromGraph(resp.Nodes, resp.Edges, snap)
 
 	result := map[string]interface{}{
 		"clusterId":   clusterID,
@@ -2956,7 +2969,11 @@ func (h *Handler) GetResourceTopology(w http.ResponseWriter, r *http.Request) {
 		if buildErr == nil && v2Resp != nil && len(v2Resp.Nodes) > 0 {
 			// Score all nodes on the FULL graph before caching.
 			// Scores are computed once and carried through BFS filtering via node.Extra.
-			attachCriticalityScores(v2Resp)
+			var snap *graph.GraphSnapshot
+			if engine := h.getGraphEngine(clusterID); engine != nil && engine.Status().Ready {
+				snap = engine.Snapshot()
+			}
+			attachCriticalityScores(v2Resp, snap)
 			topologyCacheSet(resCacheKey, v2Resp)
 		}
 	}
@@ -3016,8 +3033,13 @@ func (h *Handler) GetResourceTopology(w http.ResponseWriter, r *http.Request) {
 // the results into each node's Extra["criticality"] map. This must be
 // called ONCE on the full graph before caching so that scores survive
 // BFS filtering (Extra is carried through).
-func attachCriticalityScores(resp *topologyv2.TopologyResponse) {
-	scores := topologyv2builder.ScoreNodes(resp.Nodes, resp.Edges)
+//
+// snap may be nil (graph engine not ready for this cluster yet) — every
+// node then gets Confidence="unscored" rather than blocking the topology
+// response on the graph engine, which is a separate subsystem from the
+// topology/v2 builder.
+func attachCriticalityScores(resp *topologyv2.TopologyResponse, snap *graph.GraphSnapshot) {
+	scores := topologyv2builder.ScoreNodesFromGraph(resp.Nodes, resp.Edges, snap)
 	scoreMap := make(map[string]topologyv2builder.CriticalityScore, len(scores))
 	for _, s := range scores {
 		scoreMap[s.NodeID] = s
@@ -3031,7 +3053,6 @@ func attachCriticalityScores(resp *topologyv2.TopologyResponse) {
 			resp.Nodes[i].Extra["criticality"] = map[string]interface{}{
 				"score":           score.Score,
 				"level":           score.Level,
-				"pageRank":        score.PageRank,
 				"fanIn":           score.FanIn,
 				"fanOut":          score.FanOut,
 				"blastRadius":     score.BlastRadius,
@@ -3109,8 +3130,12 @@ func (h *Handler) GetCriticality(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, buildErr.Error())
 			return
 		}
+		var snap *graph.GraphSnapshot
+		if engine := h.getGraphEngine(clusterID); engine != nil && engine.Status().Ready {
+			snap = engine.Snapshot()
+		}
 		if built != nil && len(built.Nodes) > 0 {
-			attachCriticalityScores(built)
+			attachCriticalityScores(built, snap)
 			topologyCacheSet(cacheKey, built)
 		}
 		resp = built
@@ -3124,7 +3149,11 @@ func (h *Handler) GetCriticality(w http.ResponseWriter, r *http.Request) {
 	// Score from cached Extra (already attached by attachCriticalityScores)
 	// If Extra["criticality"] is missing (old cache entry), recompute
 	if _, hasCrit := resp.Nodes[0].Extra["criticality"]; !hasCrit {
-		attachCriticalityScores(resp)
+		var snap *graph.GraphSnapshot
+		if engine := h.getGraphEngine(clusterID); engine != nil && engine.Status().Ready {
+			snap = engine.Snapshot()
+		}
+		attachCriticalityScores(resp, snap)
 	}
 
 	results := make([]criticalitySummary, 0, len(resp.Nodes))

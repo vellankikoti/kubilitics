@@ -2,153 +2,57 @@ package simulation
 
 import (
 	"github.com/kubilitics/kubilitics-backend/internal/graph"
+	"github.com/kubilitics/kubilitics-backend/internal/intelligence/health"
+	"github.com/kubilitics/kubilitics-backend/internal/models"
 )
 
-// rescoreSnapshot recomputes PageRank, criticality scores, and SPOF status on the
-// given (mutated) snapshot. It writes directly into the snapshot's NodeScores map.
-// It reuses the exact same scoring functions from graph/scoring.go via the
-// exported wrappers in graph/scoring_export.go.
-func rescoreSnapshot(snap *graph.GraphSnapshot) {
-	// Step 1: Recompute PageRank on the mutated graph
-	pageRanks := graph.SimplePageRank(snap.Nodes, snap.Forward, snap.Reverse)
-
-	// Step 2: Recompute criticality score for every node
-	snap.NodeScores = make(map[string]float64, len(snap.Nodes))
-
-	for key, ref := range snap.Nodes {
-		fanIn := len(snap.Reverse[key])
-		hasHPA := snap.NodeHasHPA[key]
-		hasPDB := snap.NodeHasPDB[key]
-		replicas := snap.NodeReplicas[key]
-		ingressHosts := snap.NodeIngress[key]
-		isIngressExposed := len(ingressHosts) > 0
-
-		// Determine if data store: StatefulSets
-		isDataStore := ref.Kind == "StatefulSet"
-
-		// Count cross-namespace dependents via BFS on reverse adjacency
-		affected := graph.BfsWalk(snap.Reverse, key)
-		nsSet := make(map[string]bool)
-		for aKey := range affected {
-			if aRef, ok := snap.Nodes[aKey]; ok {
-				nsSet[aRef.Namespace] = true
-			}
-		}
-		crossNsCount := len(nsSet)
-
-		isSPOF := replicas <= 1 && !hasHPA && fanIn > 0
-
-		score := graph.ComputeCriticalityScore(graph.ScoringParams{
-			PageRank:         pageRanks[key],
-			FanIn:            fanIn,
-			CrossNsCount:     crossNsCount,
-			IsDataStore:      isDataStore,
-			IsIngressExposed: isIngressExposed,
-			IsSPOF:           isSPOF,
-			HasHPA:           hasHPA,
-			HasPDB:           hasPDB,
-		})
-
-		snap.NodeScores[key] = score
-	}
-}
-
-// computeHealthScore computes a single 0-100 health score from the snapshot's
-// criticality scores, SPOF count, and node metadata. This mirrors the weighted
-// formula used by the rest of the system:
+// rescoreSnapshot recomputes criticality scores and risk indicators on the
+// given (mutated) snapshot, writing directly into NodeScores/NodeRisks.
+// Calls the one canonical per-node scoring function (graph.GraphSnapshot's
+// ScoreNode method, same one BuildSnapshot uses) instead of this package's
+// own lightweight PageRank-based formula, which used to ignore several of
+// its own input signals (IsDataStore/IsIngressExposed/IsSPOF/HasHPA/HasPDB)
+// — see docs/ai/KNOWN-ISSUES.md.
 //
-//	health = 100 - (avgCriticality * 0.4) - (spofPenalty * 0.3) - (noHPAPenalty * 0.3)
-func computeHealthScore(snap *graph.GraphSnapshot) float64 {
-	if len(snap.Nodes) == 0 {
-		return 100.0
+// NodeRisks is now refreshed here too: the old version only recomputed
+// NodeScores after a mutation, leaving risk indicators stale relative to
+// the mutated graph.
+func rescoreSnapshot(snap *graph.GraphSnapshot) {
+	snap.NodeScores = make(map[string]float64, len(snap.Nodes))
+	snap.NodeRisks = make(map[string][]models.RiskIndicator, len(snap.Nodes))
+	for key := range snap.Nodes {
+		score, risks := snap.ScoreNode(key)
+		snap.NodeScores[key] = score
+		snap.NodeRisks[key] = risks
 	}
-
-	var totalScore float64
-	var spofCount int
-	var noHPACount int
-	var workloadCount int
-
-	for key, ref := range snap.Nodes {
-		// Only count workload kinds for health
-		switch ref.Kind {
-		case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob":
-			workloadCount++
-		default:
-			continue
-		}
-
-		totalScore += snap.NodeScores[key]
-
-		fanIn := len(snap.Reverse[key])
-		replicas := snap.NodeReplicas[key]
-		hasHPA := snap.NodeHasHPA[key]
-
-		if replicas <= 1 && !hasHPA && fanIn > 0 {
-			spofCount++
-		}
-		if !hasHPA {
-			noHPACount++
-		}
-	}
-
-	if workloadCount == 0 {
-		return 100.0
-	}
-
-	avgCriticality := totalScore / float64(workloadCount)
-
-	spofPenalty := float64(spofCount) / float64(workloadCount) * 100.0
-	noHPAPenalty := float64(noHPACount) / float64(workloadCount) * 100.0
-
-	health := 100.0 - (avgCriticality * 0.4) - (spofPenalty * 0.3) - (noHPAPenalty * 0.3)
-
-	if health < 0 {
-		health = 0
-	}
-	if health > 100 {
-		health = 100
-	}
-
-	return health
 }
 
-// countSPOFs returns the total number of single-points-of-failure in the snapshot.
-// Only workload controllers (Deployment, StatefulSet, DaemonSet) are candidates —
-// Pods, Services, ConfigMaps etc. are not workloads that have replicas.
+// computeHealthScore delegates to the canonical namespace-structural health
+// engine (internal/intelligence/health, the same one backing /health and
+// /risk-ranking) instead of this package's own ad hoc linear formula.
+// rescoreSnapshot is called exactly twice per simulation request (once for
+// the baseline snapshot, once for the mutated clone — see engine.go), not
+// in a hot loop, so there is no performance reason to keep a cheaper,
+// inconsistent formula here.
+func computeHealthScore(snap *graph.GraphSnapshot) float64 {
+	report := health.ComputeHealthReport("simulation", health.NewSnapshotAdapter(snap))
+	return report.Score
+}
+
+// countSPOFs returns the total number of single-points-of-failure in the
+// snapshot, using the canonical graph.GraphSnapshot.IsSPOF rule. Unlike the
+// function this replaces, it does not restrict candidates to
+// Deployment/StatefulSet/DaemonSet — IsSPOF already only fires for nodes
+// with real fan-in and excludes DaemonSets itself, and no other canonical
+// SPOF consumer (the /spofs endpoint, health scoring) applies a kind
+// allowlist either; narrowing it here was an undocumented inconsistency,
+// not an intentional scoping decision.
 func countSPOFs(snap *graph.GraphSnapshot) int {
 	count := 0
-	for key, ref := range snap.Nodes {
-		switch ref.Kind {
-		case "Deployment", "StatefulSet", "DaemonSet":
-			// Only workload types can be SPOFs
-		default:
-			continue
-		}
-		fanIn := len(snap.Reverse[key])
-		replicas := snap.NodeReplicas[key]
-		hasHPA := snap.NodeHasHPA[key]
-		if replicas <= 1 && !hasHPA && fanIn > 0 {
+	for key := range snap.Nodes {
+		if snap.IsSPOF(key) {
 			count++
 		}
 	}
 	return count
-}
-
-// isSPOF returns whether the given node key is a single-point-of-failure.
-// Only workload controllers can be SPOFs.
-func isSPOF(snap *graph.GraphSnapshot, key string) bool {
-	ref, ok := snap.Nodes[key]
-	if !ok {
-		return false
-	}
-	switch ref.Kind {
-	case "Deployment", "StatefulSet", "DaemonSet":
-		// Only workload types
-	default:
-		return false
-	}
-	fanIn := len(snap.Reverse[key])
-	replicas := snap.NodeReplicas[key]
-	hasHPA := snap.NodeHasHPA[key]
-	return replicas <= 1 && !hasHPA && fanIn > 0
 }
