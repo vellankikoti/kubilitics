@@ -52,8 +52,8 @@ import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sR
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { getPVCConsumers } from '@/services/backendApiClient';
-import { useQueries } from '@tanstack/react-query';
+import { getPVCConsumers, getPVCStats } from '@/services/backendApiClient';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -217,17 +217,6 @@ export default function PersistentVolumeClaims() {
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sPVC[], [data?.allItems]);
  const items: PVC[] = useMemo(() => (isConnected ? allItems.map(mapPVC) : []), [isConnected, allItems]);
 
- const stats = useMemo(() => {
- const fullList = isConnected ? allItems.map(mapPVC) : [];
- return {
- total: fullList.length,
- bound: fullList.filter((p) => p.status === 'Bound').length,
- pending: fullList.filter((p) => p.status === 'Pending').length,
- lost: fullList.filter((p) => p.status === 'Lost').length,
- expanding: fullList.filter((p) => p.status === 'Expanding').length,
- };
- }, [isConnected, allItems]);
-
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
@@ -299,6 +288,24 @@ export default function PersistentVolumeClaims() {
  const activeCluster = useActiveCluster();
  const currentClusterId = useActiveClusterId();
  const clusterId = currentClusterId ?? null;
+
+ // Stat tiles now come from a single backend aggregate (2026-12-05
+ // follow-up to the P0 resource-list pagination fix) computed in one
+ // informer-cache pass, instead of fetching every PVC client-side just to
+ // filter-count by status.
+ const pvcStatsQuery = useQuery({
+ queryKey: ['pvc-stats', clusterId],
+ queryFn: () => getPVCStats(backendBaseUrl!, clusterId!),
+ enabled: !!(isBackendConfigured && clusterId && isConnected),
+ staleTime: 15_000,
+ });
+ const stats = useMemo(() => ({
+ total: pvcStatsQuery.data?.total ?? 0,
+ bound: pvcStatsQuery.data?.bound ?? 0,
+ pending: pvcStatsQuery.data?.pending ?? 0,
+ lost: pvcStatsQuery.data?.lost ?? 0,
+ expanding: pvcStatsQuery.data?.expanding ?? 0,
+ }), [pvcStatsQuery.data]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((p) => ({

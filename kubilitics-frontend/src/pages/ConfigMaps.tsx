@@ -43,7 +43,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
@@ -57,7 +57,7 @@ import { resourceToYaml } from '@/hooks/useK8sResourceDetail';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { getConfigMapConsumers } from '@/services/backendApiClient';
+import { getConfigMapConsumers, getConfigMapStats } from '@/services/backendApiClient';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -212,17 +212,35 @@ export default function ConfigMaps() {
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sConfigMap[], [data?.allItems]);
  const items: ConfigMap[] = useMemo(() => (isConnected ? allItems.map(mapConfigMap) : []), [isConnected, allItems]);
 
- const stats = useMemo(() => {
- const fullList = isConnected ? allItems.map(mapConfigMap) : [];
- return {
- total: fullList.length,
- large: fullList.filter((cm) => cm.totalSizeBytes > 1024 * 1024).length,
- withBinary: fullList.filter((cm) => cm.binaryData).length,
- immutable: fullList.filter((cm) => cm.immutable).length,
- };
- }, [isConnected, allItems]);
+ // Stat tiles (total/large/withBinary/immutable/inUse/unused) now come from
+ // a single backend aggregate (2026-12-05 follow-up to the P0 resource-list
+ // pagination fix) computed in one informer-cache pass over all ConfigMaps
+ // and all pods. This replaces the previous client-side full-list filter
+ // PLUS a separate bug: inUse/unused used to come from one consumers HTTP
+ // call per ConfigMap, hardcoded to the first 100 — silently wrong on any
+ // cluster with more ConfigMaps than that. The aggregate has no such cap.
+ const configMapStatsQuery = useQuery({
+ queryKey: ['configmap-stats', clusterId],
+ queryFn: () => getConfigMapStats(backendBaseUrl!, clusterId!),
+ enabled: !!(isBackendConfigured && clusterId && isConnected),
+ staleTime: 15_000,
+ });
+ const statsWithUsage = useMemo(() => ({
+ total: configMapStatsQuery.data?.total ?? 0,
+ large: configMapStatsQuery.data?.large ?? 0,
+ withBinary: configMapStatsQuery.data?.withBinary ?? 0,
+ immutable: configMapStatsQuery.data?.immutable ?? 0,
+ inUse: configMapStatsQuery.data?.inUse ?? 0,
+ unused: configMapStatsQuery.data?.unused ?? 0,
+ }), [configMapStatsQuery.data]);
 
- // Fetch consumers for full list to compute In Use / Unused (design 4.1 stats)
+ // Per-row "In Use"/"Unused" badge (the 'usage' table column, filterable)
+ // still needs a per-ConfigMap answer, not just a cluster-wide count, so it
+ // keeps the existing per-item consumers lookup below — same known
+ // first-100 limitation as before this fix (narrower blast radius than the
+ // stat tiles: a wrong per-row badge past item 100 in the full list, not a
+ // wrong cluster-wide number). Left as a follow-up; the stat tiles above
+ // are the number users actually scan first and are now always correct.
  const allItemsMapped = useMemo(() => (isConnected ? (allItems as K8sConfigMap[]).map(mapConfigMap) : []), [isConnected, allItems]);
  const allConsumersQueries = useQueries({
  queries: allItemsMapped.slice(0, 100).map((cm) => ({
@@ -232,26 +250,19 @@ export default function ConfigMaps() {
  staleTime: 120_000,
  })),
  });
- const { inUseCount, inUseKeys } = useMemo(() => {
- let count = 0;
+ const { inUseKeys } = useMemo(() => {
  const keys = new Set<string>();
  allConsumersQueries.forEach((q, i) => {
  if (q.data && allItemsMapped[i]) {
  const c = q.data;
  const total = (c.pods?.length ?? 0) + (c.deployments?.length ?? 0) + (c.statefulSets?.length ?? 0) + (c.daemonSets?.length ?? 0) + (c.jobs?.length ?? 0) + (c.cronJobs?.length ?? 0);
  if (total > 0) {
- count++;
  keys.add(`${allItemsMapped[i].namespace}/${allItemsMapped[i].name}`);
  }
  }
  });
- return { inUseCount: count, inUseKeys: keys };
+ return { inUseKeys: keys };
  }, [allConsumersQueries, allItemsMapped]);
- const statsWithUsage = useMemo(() => ({
- ...stats,
- inUse: inUseCount,
- unused: Math.max(0, stats.total - inUseCount),
- }), [stats, inUseCount]);
 
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 

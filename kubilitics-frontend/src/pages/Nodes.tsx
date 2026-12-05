@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { PageLayout } from '@/components/layout/PageLayout';
 import { Server, Search, MoreHorizontal,
  Layers, Lock, Unlock, List, ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
@@ -31,14 +31,14 @@ import {
  DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Checkbox } from '@/components/ui/checkbox';
-import { usePaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, useK8sResourceList, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
+import { usePaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { getActiveCluster, useActiveCluster } from '@/stores/clusterPresenceStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useAIContextStore } from '@/stores/aiContextStore';
 import { Sparkles } from 'lucide-react';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
-import { getNodeMetrics, postNodeCordon, postNodeDrain } from '@/services/backendApiClient';
+import { getNodeMetrics, postNodeCordon, postNodeDrain, getPodCountsByNode } from '@/services/backendApiClient';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import {
@@ -300,25 +300,19 @@ export default function Nodes() {
  const tableContainerRef = useRef<HTMLDivElement>(null);
  const nodes: Node[] = useMemo(() => (isConnected ? ((data?.allItems ?? []) as NodeResource[]).map(transformNodeResource) : []), [isConnected, data?.allItems]);
 
- // Per-node pod counts need to see every pod's spec.nodeName, so this can't
- // be served from Pods.tsx's own (now paginated) query — it's a genuine
- // aggregate that only a backend count-only endpoint could serve without an
- // unbounded fetch. Scoped-out of the frontend list-pagination fix
- // (2026-12-05, kubilitics-frontend P1 scale audit): a backend aggregate
- // (e.g. pod counts grouped by node, returned from the cluster summary or a
- // dedicated endpoint) is the real fix and needs backend work, tracked
- // separately. This remains the one unbounded full-pod-list fetch left in
- // the app after that fix — same behavior as before, not worsened.
- const podsListQuery = useK8sResourceList<KubernetesResource & { spec?: { nodeName?: string } }>('pods', undefined, { limit: 5000, enabled: isConnected });
- const podCountByNode = useMemo(() => {
- const items = podsListQuery.data?.items ?? [];
- const map: Record<string, number> = {};
- for (const p of items) {
- const nodeName = p.spec?.nodeName;
- if (nodeName) map[nodeName] = (map[nodeName] ?? 0) + 1;
- }
- return map;
- }, [podsListQuery.data?.items]);
+ // Per-node pod counts need to see every pod's spec.nodeName across the
+ // whole cluster — previously fetched via an unbounded 5000-pod client-side
+ // list just to group-count. Now served by a dedicated backend aggregate
+ // (2026-12-05 follow-up to the P0 resource-list pagination fix) that does
+ // the same grouping server-side, in one informer-cache pass, without
+ // shipping every pod's full object body to the browser.
+ const podCountByNodeQuery = useQuery({
+ queryKey: ['pods-count-by-node', clusterId],
+ queryFn: () => getPodCountsByNode(backendBaseUrl, clusterId!),
+ enabled: !!(isBackendConfigured && clusterId && isConnected),
+ staleTime: 15_000,
+ });
+ const podCountByNode = podCountByNodeQuery.data ?? {};
 
  const nodesWithPodCount: Node[] = useMemo(() => {
  return nodes.map((n) => {

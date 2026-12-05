@@ -1,0 +1,291 @@
+package rest
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/gorilla/mux"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubilitics/kubilitics-backend/internal/k8s"
+	"github.com/kubilitics/kubilitics-backend/internal/pkg/logger"
+	"github.com/kubilitics/kubilitics-backend/internal/pkg/validate"
+)
+
+// This file adds cluster-wide aggregate endpoints that were previously only
+// derivable on the frontend by fetching the full, unbounded resource list
+// (e.g. all 5000 pods just to count them per node). Each handler here does
+// exactly one pass over the informer cache (falling back to a single,
+// liveListTimeout-bounded live List call when the cache isn't warm yet —
+// same convention buildClusterSummary already uses) instead of shipping the
+// full object list to the browser for the frontend to reduce itself.
+
+// podsForStats returns every pod in the cluster, cache-first.
+func (h *Handler) podsForStats(r *http.Request, clusterID string) ([]corev1.Pod, error) {
+	im := h.clusterService.GetInformerManager(clusterID)
+	if pods, ok := k8s.ListTypedFromCache[corev1.Pod](im, "pods", "", metav1.ListOptions{}); ok {
+		return pods, nil
+	}
+	client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+	if err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+	defer cancel()
+	list, err := client.Clientset.CoreV1().Pods("").List(cctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// GetPodCountsByNode handles GET /clusters/{clusterId}/resources/pods/counts-by-node
+// Returns { "<nodeName>": <podCount> } for every node with at least one pod
+// scheduled on it. Replaces the frontend's previous pattern of fetching
+// every pod (unbounded at scale) just to group-count by spec.nodeName.
+func (h *Handler) GetPodCountsByNode(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	pods, err := h.podsForStats(r, clusterID)
+	if err != nil {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+		return
+	}
+	counts := make(map[string]int)
+	for i := range pods {
+		node := pods[i].Spec.NodeName
+		if node == "" {
+			continue
+		}
+		counts[node]++
+	}
+	respondJSON(w, http.StatusOK, counts)
+}
+
+// ConfigMapStats is the response for GET .../resources/configmaps/stats.
+type ConfigMapStats struct {
+	Total      int `json:"total"`
+	Large      int `json:"large"`
+	WithBinary int `json:"withBinary"`
+	Immutable  int `json:"immutable"`
+	InUse      int `json:"inUse"`
+	Unused     int `json:"unused"`
+}
+
+const largeConfigMapOrSecretBytes = 1024 * 1024 // 1MB, matches the frontend's existing "Large" threshold
+
+func configMapByteSize(cm *corev1.ConfigMap) int {
+	total := 0
+	for _, v := range cm.Data {
+		total += len(v)
+	}
+	for _, v := range cm.BinaryData {
+		total += len(v)
+	}
+	return total
+}
+
+// referencedConfigMapKeys returns "namespace/name" for every ConfigMap this
+// pod references via a volume, envFrom, or env valueFrom — the same three
+// reference shapes podReferencesConfigMap (consumers.go) checks for a single
+// name, generalized here to collect every name a pod references in one pass
+// so an aggregate can be built in O(pods), not O(pods * configmaps).
+func referencedConfigMapKeys(pod *corev1.Pod) []string {
+	var keys []string
+	for _, vol := range pod.Spec.Volumes {
+		if vol.ConfigMap != nil {
+			keys = append(keys, pod.Namespace+"/"+vol.ConfigMap.Name)
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		for _, ef := range c.EnvFrom {
+			if ef.ConfigMapRef != nil {
+				keys = append(keys, pod.Namespace+"/"+ef.ConfigMapRef.Name)
+			}
+		}
+		for _, env := range c.Env {
+			if env.ValueFrom != nil && env.ValueFrom.ConfigMapKeyRef != nil {
+				keys = append(keys, pod.Namespace+"/"+env.ValueFrom.ConfigMapKeyRef.Name)
+			}
+		}
+	}
+	return keys
+}
+
+// GetConfigMapStats handles GET /clusters/{clusterId}/resources/configmaps/stats
+// Replaces the frontend's previous pattern of (a) fetching every ConfigMap
+// client-side just to compute large/withBinary/immutable counts, and (b)
+// firing one consumers HTTP call per ConfigMap (capped at the first 100,
+// silently wrong beyond that) to compute inUse/unused. This does both in a
+// single cache pass: one over all ConfigMaps, one over all pods.
+func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	im := h.clusterService.GetInformerManager(clusterID)
+	configMaps, ok := k8s.ListTypedFromCache[corev1.ConfigMap](im, "configmaps", "", metav1.ListOptions{})
+	if !ok {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+			return
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		list, err := client.Clientset.CoreV1().ConfigMaps("").List(cctx, metav1.ListOptions{})
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		configMaps = list.Items
+	}
+	pods, err := h.podsForStats(r, clusterID)
+	if err != nil {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+		return
+	}
+
+	referenced := make(map[string]bool)
+	for i := range pods {
+		for _, key := range referencedConfigMapKeys(&pods[i]) {
+			referenced[key] = true
+		}
+	}
+
+	stats := ConfigMapStats{Total: len(configMaps)}
+	for i := range configMaps {
+		cm := &configMaps[i]
+		if configMapByteSize(cm) > largeConfigMapOrSecretBytes {
+			stats.Large++
+		}
+		if len(cm.BinaryData) > 0 {
+			stats.WithBinary++
+		}
+		if cm.Immutable != nil && *cm.Immutable {
+			stats.Immutable++
+		}
+		if referenced[cm.Namespace+"/"+cm.Name] {
+			stats.InUse++
+		}
+	}
+	stats.Unused = stats.Total - stats.InUse
+	respondJSON(w, http.StatusOK, stats)
+}
+
+// SecretStats is the response for GET .../resources/secrets/stats.
+type SecretStats struct {
+	Total  int `json:"total"`
+	Opaque int `json:"opaque"`
+	TLS    int `json:"tls"`
+	Docker int `json:"docker"`
+	SA     int `json:"sa"`
+}
+
+// GetSecretStats handles GET /clusters/{clusterId}/resources/secrets/stats
+// Secrets.tsx's stats tile only ever needed by-type counts (no inUse/unused
+// tile exists there, unlike ConfigMaps) — this replaces its full-list fetch
+// with a single cache pass, no consumer/reference cross-referencing needed.
+func (h *Handler) GetSecretStats(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	im := h.clusterService.GetInformerManager(clusterID)
+	secrets, ok := k8s.ListTypedFromCache[corev1.Secret](im, "secrets", "", metav1.ListOptions{})
+	if !ok {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+			return
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		list, err := client.Clientset.CoreV1().Secrets("").List(cctx, metav1.ListOptions{})
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		secrets = list.Items
+	}
+
+	stats := SecretStats{Total: len(secrets)}
+	for i := range secrets {
+		switch secrets[i].Type {
+		case corev1.SecretTypeTLS:
+			stats.TLS++
+		case corev1.SecretTypeDockerConfigJson, corev1.SecretTypeDockercfg:
+			stats.Docker++
+		case corev1.SecretTypeServiceAccountToken:
+			stats.SA++
+		case "", corev1.SecretTypeOpaque:
+			stats.Opaque++
+		}
+	}
+	respondJSON(w, http.StatusOK, stats)
+}
+
+// PVCStats is the response for GET .../resources/persistentvolumeclaims/stats.
+type PVCStats struct {
+	Total     int `json:"total"`
+	Bound     int `json:"bound"`
+	Pending   int `json:"pending"`
+	Lost      int `json:"lost"`
+	Expanding int `json:"expanding"`
+}
+
+// GetPVCStats handles GET /clusters/{clusterId}/resources/persistentvolumeclaims/stats
+func (h *Handler) GetPVCStats(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	im := h.clusterService.GetInformerManager(clusterID)
+	pvcs, ok := k8s.ListTypedFromCache[corev1.PersistentVolumeClaim](im, "persistentvolumeclaims", "", metav1.ListOptions{})
+	if !ok {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+			return
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		list, err := client.Clientset.CoreV1().PersistentVolumeClaims("").List(cctx, metav1.ListOptions{})
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pvcs = list.Items
+	}
+
+	stats := PVCStats{Total: len(pvcs)}
+	for i := range pvcs {
+		switch string(pvcs[i].Status.Phase) {
+		case "Bound":
+			stats.Bound++
+		case "Pending":
+			stats.Pending++
+		case "Lost":
+			stats.Lost++
+		case "Expanding":
+			stats.Expanding++
+		}
+	}
+	respondJSON(w, http.StatusOK, stats)
+}

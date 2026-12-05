@@ -42,7 +42,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
@@ -55,7 +55,7 @@ import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sR
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { getSecretConsumers, getSecretTLSInfo, type TLSSecretInfo } from '@/services/backendApiClient';
+import { getSecretConsumers, getSecretTLSInfo, getSecretStats, type TLSSecretInfo } from '@/services/backendApiClient';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -247,16 +247,23 @@ export default function Secrets() {
  const allItems = (data?.allItems ?? []) as K8sSecret[];
  const items: Secret[] = useMemo(() => (isConnected ? allItems.map(mapSecret) : []), [isConnected, allItems]);
 
- const stats = useMemo(() => {
- const fullList = isConnected ? allItems.map(mapSecret) : [];
- return {
- total: fullList.length,
- opaque: fullList.filter((s) => !s.type || s.type === 'Opaque').length,
- tls: fullList.filter((s) => s.type === 'kubernetes.io/tls').length,
- docker: fullList.filter((s) => s.type === 'kubernetes.io/dockerconfigjson').length,
- sa: fullList.filter((s) => s.type === 'kubernetes.io/service-account-token').length,
- };
- }, [isConnected, allItems]);
+ // Stat tiles now come from a single backend aggregate (2026-12-05
+ // follow-up to the P0 resource-list pagination fix) computed in one
+ // informer-cache pass, instead of fetching every Secret client-side just
+ // to filter-count by type.
+ const secretStatsQuery = useQuery({
+ queryKey: ['secret-stats', clusterId],
+ queryFn: () => getSecretStats(backendBaseUrl!, clusterId!),
+ enabled: !!(isBackendConfigured && clusterId && isConnected),
+ staleTime: 15_000,
+ });
+ const stats = useMemo(() => ({
+ total: secretStatsQuery.data?.total ?? 0,
+ opaque: secretStatsQuery.data?.opaque ?? 0,
+ tls: secretStatsQuery.data?.tls ?? 0,
+ docker: secretStatsQuery.data?.docker ?? 0,
+ sa: secretStatsQuery.data?.sa ?? 0,
+ }), [secretStatsQuery.data]);
 
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 

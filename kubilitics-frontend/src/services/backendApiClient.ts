@@ -88,7 +88,7 @@ export {
 export { getBlastRadius } from './api/blastRadius';
 
 // ── Resources ─────────────────────────────────────────────────────────────────
-export type { ResourceListParams } from './api/resources';
+export type { ResourceListParams, ConfigMapStats, SecretStats, PVCStats } from './api/resources';
 export {
   listCRDInstances,
   listResources,
@@ -106,6 +106,10 @@ export {
   getStorageClassPVCounts,
   getNamespaceCounts,
   getServiceAccountTokenCounts,
+  getPodCountsByNode,
+  getConfigMapStats,
+  getSecretStats,
+  getPVCStats,
   postDeploymentRollback,
   postNodeCordon,
   postNodeDrain,

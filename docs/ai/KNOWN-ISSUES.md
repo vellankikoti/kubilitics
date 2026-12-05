@@ -729,3 +729,60 @@ at the next upstream release of the relevant tool.
   (confirmed by diffing error output against the pre-change baseline) and
   the full `vitest run src/pages` suite (70 passed, 1 skipped) is
   unaffected.
+
+- **Core-layer robustness pass, follow-ups closed (2026-12-05).** Two
+  items deferred from the same-day scale pass above (needs a backend
+  aggregate, not a frontend patch) are now closed:
+  - **Nodes.tsx's redundant unbounded pod fetch** (used only to compute
+    per-node pod counts, duplicating Pods.tsx's own fetch) replaced with
+    a new `GET /clusters/{clusterId}/resources/pods/counts-by-node`
+    aggregate, computed server-side from the informer cache.
+  - **ConfigMaps/Secrets/PersistentVolumeClaims stats cards** replaced
+    their full-list client fetch with new per-kind `.../resources/
+    {configmaps,secrets,persistentvolumeclaims}/stats` aggregates.
+    **Found a real correctness bug while fixing the perf one**:
+    ConfigMaps.tsx's `inUse`/`unused` stat tiles computed "is this
+    ConfigMap referenced by anything" via one backend HTTP call per
+    ConfigMap (`useQueries`), capped at the first 100 — on any cluster
+    with more than 100 ConfigMaps, those stat tiles were silently wrong,
+    not just slow, undercounting `inUse` for every ConfigMap past the
+    cap. The new `GetConfigMapStats` endpoint does one pass over all
+    pods to build a referenced-keys set (reusing the existing
+    `podReferencesConfigMap` detection logic, generalized to collect all
+    references per pod in one pass instead of one query per ConfigMap),
+    then one pass over all ConfigMaps — fixing the undercount and the
+    N+1 in the same change. Regression test
+    `TestGetConfigMapStats_InUseCorrectAcross150Items` proves 75/150
+    reports correctly where the old 100-item-capped approach would have
+    undercounted. Secrets.tsx was checked and ruled out — it has no
+    equivalent all-items stat tile, only the already-bounded
+    per-visible-row "Used By" tooltip, so no equivalent bug existed
+    there. Each page's per-row "Used By"/"usage" column still uses the
+    narrower, pre-existing per-visible-page lookup — unchanged, since
+    that's a different, already-bounded concern from the stat tiles.
+  - **Topology namespace-drill-down at 5-10k pod scale — investigated,
+    confirmed already adequate, not a defect.** The other deferred item
+    (`ENTERPRISE-SCALE-RELIABILITY-REPORT.md` §20 item 1). Traced the
+    actual code path first: `useTopologyData.ts` already fires exactly
+    one unscoped backend request regardless of whether 0, 1, or all N
+    namespaces are selected — "expand many/all namespaces" is a
+    client-side re-filter of already-fetched data (`filterByNamespaces`,
+    O(nodes+edges), Set-based), never N backend round-trips; already
+    proven by an existing test suite
+    (`useTopologyData.test.tsx`). The genuinely untested variable was
+    whether the single unscoped `Engine.BuildGraph` call stays fast when
+    the cluster's objects are spread across many distinct namespaces —
+    every prior benchmark hardcoded a single namespace. New load test
+    (`internal/topology/namespace_scale_test.go`, same `fake.
+    NewSimpleClientset` convention as `engine_resource_test.go`): 10,000
+    pods + Deployment/ReplicaSet/Service/ConfigMap/Secret per namespace
+    across 250 distinct namespaces. Measured: unscoped `BuildGraph`
+    (the real "many/all namespaces" path) ~70-90ms for ~11,500 nodes;
+    scoped to 1 namespace &lt;1ms, correctly returning only that
+    namespace's 46 nodes (confirms `PruneDisconnectedClusterScoped` and
+    namespace-scoped List calls take effect). No fix needed — this
+    closes §20 item 1 as "tested, confirmed adequate," not "still
+    unknown."
+  Full backend suite (`go build`/`vet`/`test -race`, all packages) and
+  frontend (`tsc -p tsconfig.app.json`, `vitest run src/pages` — 72
+  passed/1 skipped) clean.
