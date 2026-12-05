@@ -14,11 +14,9 @@ import { motion } from "framer-motion";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Progress } from "@/components/ui/progress";
-import { useBackendConfigStore } from "@/stores/backendConfigStore";
 import { useClusterOverview } from "@/hooks/useClusterOverview";
 import { useClusterUtilization } from "@/hooks/useClusterUtilization";
 import { useK8sResourceList } from "@/hooks/useKubernetes";
-import { useConnectionStatus } from "@/hooks/useConnectionStatus";
 import { useClusterReachability } from "@/hooks/useClusterReachability";
 import { Loader2, Server, Cpu, MemoryStick, Hexagon, Info, Layers } from "lucide-react";
 import { EmptyNoClusters } from "@/components/ui/empty-state";
@@ -210,7 +208,6 @@ function CapacityDonut({
 export const ClusterCapacity = () => {
   const currentClusterId = useActiveClusterId();
   const clusterId = currentClusterId ?? undefined;
-  const { isConnected } = useConnectionStatus();
   const reachability = useClusterReachability(clusterId);
   const isUnreachable = reachability.status === 'unreachable' || reachability.status === 'error';
   // Final review, Important #4: Health and Capacity must agree on the
@@ -223,11 +220,25 @@ export const ClusterCapacity = () => {
   const overview = useClusterOverview(clusterId);
   const { utilization: clusterUtil } = useClusterUtilization(clusterId);
 
+  // 2026-12-05: this used to gate on useConnectionStatus().isConnected — a
+  // SEPARATE signal (isBackendConfigured && !!activeCluster from
+  // clusterPresenceStore) that can be false for a render or two around a
+  // reconnect/retry cycle even while `reachability` (the one hook every UI
+  // is supposed to gate on, per useClusterReachability.ts's own doc
+  // comment) already says 'connected'. When that happened, this query never
+  // fired, nodeCount stayed 0, and the component fell straight through to
+  // the "No clusters connected" empty state below — reproducing, via a
+  // different code path, the exact Health-says-healthy/Capacity-says-
+  // disconnected contradiction this file's own test suite was written to
+  // lock out. Gating on `reachability` instead — the same signal already
+  // driving isUnreachable/isConnecting just above — makes it impossible
+  // for this component's own branches to disagree with its own data fetch.
+  const isReachable = reachability.status === 'connected';
   const { data: nodesData, isLoading: nodesLoading } = useK8sResourceList(
-    "nodes", undefined, { enabled: isConnected },
+    "nodes", undefined, { enabled: isReachable },
   );
   const { data: podsData, isLoading: podsLoading } = useK8sResourceList(
-    "pods", undefined, { enabled: isConnected, limit: 5000 },
+    "pods", undefined, { enabled: isReachable, limit: 5000 },
   );
 
   const isLoading = nodesLoading || podsLoading;

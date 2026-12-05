@@ -398,3 +398,124 @@ at the next upstream release of the relevant tool.
   path removes + triggers `Manager.Refresh`), `ClusterPickerPage.test.tsx`
   (button hidden outside desktop mode, hidden for the active cluster,
   confirm-and-call-API happy path).
+
+- **Dashboard self-contradiction: Cluster Health shows a real score while
+  Cluster Capacity shows "No clusters connected," same cluster, same
+  moment (2026-12-05).** User-reported with screenshots from a live
+  client demo over an IBM Cloud/OpenShift PAG connection — Health: 60,
+  "Needs Attention", real breakdown numbers; Capacity, right next to it:
+  "No clusters connected" / "Connect Cluster" button; a third tile
+  (Deployments: 230) showed real data at the same time. This exact
+  contradiction was partially fixed before
+  (`ClusterCapacity.test.tsx`'s own file header: "Task 6... the exact
+  contradiction reported") by making the unreachable/connecting message
+  branches agree with `useClusterReachability` — but the fix missed that
+  `ClusterCapacity.tsx`'s actual node/pod DATA FETCH was still gated on a
+  different, independently-computed hook, `useConnectionStatus()`
+  (`isBackendConfigured && !!activeCluster` from clusterPresenceStore) —
+  confirmed by reading the component: `useK8sResourceList("nodes", {
+  enabled: isConnected })` where `isConnected` came from
+  `useConnectionStatus`, not from `reachability`. The two can disagree for
+  a render or two around a reconnect (reachability flips to 'connected'
+  before/after activeCluster settles), during which the message branches
+  correctly show nothing-is-wrong but the query that would populate
+  `cap.nodeCount` never fires, so the component falls through to its own
+  `!hasData` → "No clusters connected" empty state — the identical bug
+  class reappearing from a different internal source, exactly like the
+  sidebar-counters history ("patched one symptom, the zero-mask kept
+  re-emerging from a different source"). `useHealthScore`/
+  `useClusterOverview` were never wired to `useConnectionStatus` at all
+  (they gate on `isConfigured && !!clusterId`), which is why Health kept
+  showing real numbers while Capacity zeroed out.
+  Fixed by removing `useConnectionStatus` from `ClusterCapacity.tsx`
+  entirely and gating both `useK8sResourceList` calls on
+  `reachability.status === 'connected'` — the same signal already driving
+  the component's own isUnreachable/isConnecting branches, so it is now
+  structurally impossible for this component to disagree with itself.
+  Checked all other dashboard widgets that still use `useConnectionStatus`
+  (`PodHealthSummary`, `ClusterPulseRow`, `AlertsStrip`,
+  `DashboardQuickStats`, `RecentActivityPanel`) — none of them also import
+  `useClusterReachability`, so none has this same two-signal-in-one-
+  component shape; this appears to have been an isolated regression in
+  `ClusterCapacity.tsx`, not a systemic pattern, but worth re-checking if
+  a similar contradiction surfaces on a different widget pair.
+  Regression test: `ClusterCapacity.test.tsx`'s "renders real capacity
+  data when reachability is connected, even though useConnectionStatus is
+  never involved" — asserts the component doesn't even import that hook,
+  not just that it behaves correctly with a particular mock.
+
+- **Raw Go/client-go error text shown verbatim in the UI (2026-12-05).**
+  Same user report, quoted directly: a sidebar banner reading
+  `Cluster unreachable — connection "https://<pag-endpoint>...:7202/api/
+  v1/nodes?limit=1": context deadline exceeded`. Traced to
+  `resilient.WrapClusterHandler` (`kubilitics-backend/internal/api/
+  resilient/wrap.go`) — the single shared middleware every cluster-scoped
+  "resilient" endpoint (including `/summary`, which feeds
+  `useResourceCounts` → `Sidebar.tsx`'s `ClusterUnreachableBoundary`) goes
+  through — setting `ErrorMessage: err.Error()` directly, with zero
+  humanization, confirmed by reading the line. `ClusterUnreachableBoundary`
+  then interpolates that string straight into the banner
+  (`` `Cluster unreachable — ${errorMessage}` ``) with no further
+  processing on the frontend either.
+  Fixed by adding `HumanizeClusterError(err) string`
+  (`internal/api/resilient/classify.go`, alongside the existing
+  `IsTransientClusterError` it mirrors branch-for-branch so "is this
+  transient" and "how do I describe it" can never disagree) and calling
+  it at that one choke point instead of `err.Error()` — fixes every
+  resilient endpoint at once, not just `/summary`. The raw error is now
+  logged server-side (`log.Printf("resilient: cluster unreachable (%s):
+  %v", ...)`) instead of being silently dropped, so operators still get
+  the detail the user should never have to see. Deliberately NOT fixed in
+  this pass: `internal/api/rest/fleet.go` has two sibling spots
+  (`ErrorMessage: summaryErr.Error()`, `LastErrorMsg: lastErr.Error()`)
+  with the identical bug — skipped because that file already had
+  unrelated uncommitted changes in progress from a different piece of
+  work at the time, and editing it risked colliding with that; pick these
+  up in the next session that touches `fleet.go` cleanly.
+  Regression tests: `internal/api/resilient/humanize_test.go` — 11 cases
+  including the literal reported shape (a `*url.Error` wrapping
+  `context.DeadlineExceeded` with a PAG-style URL) and a shared
+  `assertNoRawGoInternals` helper so every case is checked against the
+  same "must not leak Go/network internals" bar, not just "returns some
+  string."
+
+- **Follow-up (2026-12-05, UNVERIFIED — could not reproduce live): why
+  first connect to a PAG-style cluster takes minutes, not seconds, and
+  feels flaky.** Same user report: "after connecting and clicking retry
+  and waiting for more than 5 minutes I got some details... but
+  disappeared again," contrasted with Headlamp feeling instant on the
+  same cluster. Traced the concrete mechanism (code-read, not live-tested
+  — no PAG-connected cluster or Headlamp side-by-side available this
+  session): `buildClusterSummary` (`internal/api/rest/handler.go`,
+  `GetClusterSummary`'s fetch half) fans out roughly 26 separate List
+  calls to build one dashboard summary, bounded by a 20s
+  `clusterSummaryTimeout` ceiling per attempt. Each resource kind prefers
+  its informer cache (`im.HasSynced()`), but explicitly falls back to a
+  **live round-trip List call against the API server** whenever that
+  kind's informer hasn't finished its initial sync yet — confirmed by
+  reading the `if nodes == nil { nodes, _ = client.Clientset...List(...) }`
+  fallback directly. On a brand-new connection to a high-latency
+  PAG-fronted cluster, every one of ~26 informers has to complete its own
+  initial LIST+WATCH sync before `HasSynced()` is true; until each one
+  does, every dashboard summary request pays a live round-trip for that
+  kind, which can itself approach or exceed the 20s ceiling over a slow
+  link — producing exactly the observed pattern: repeated timeouts,
+  eventual partial success once some informers finish warming up, no
+  single moment where the dashboard "becomes" reliable. This is
+  structurally different from Headlamp's model (resources are fetched
+  lazily, per page/resource kind, never blocked behind one eager
+  ~26-way fan-out for a single landing-page summary) — that is the most
+  likely reason the same cluster feels instant there and glacial here,
+  though this was not confirmed by instrumenting a real connection.
+  **Not fixed in this pass — this is an architecture question, not a
+  patch:** candidate directions (not decided): (a) return the summary
+  with per-kind partial data immediately and let not-yet-synced kinds
+  fill in asynchronously instead of blocking the whole response on the
+  slowest kind; (b) surface informer sync progress ("12/26 resource
+  caches ready") instead of an undifferentiated spinner so a slow-but-
+  working connection doesn't look identical to a broken one; (c)
+  pre-warm informers for a newly-added cluster in the background at
+  registration time rather than on first dashboard visit. Needs a
+  dedicated investigation session with either a live high-latency
+  cluster or an artificially-throttled one to confirm the mechanism
+  before committing to a direction.

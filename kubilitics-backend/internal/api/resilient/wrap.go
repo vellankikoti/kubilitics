@@ -35,9 +35,17 @@ func WrapClusterHandler[T any](
 			return
 		}
 		if IsTransientClusterError(err) {
+			// The raw error (client-go/network internals) is logged here for
+			// whoever operates this backend, never sent to the UI — ErrorMessage
+			// is the human-readable form. Before this, ErrorMessage was err.Error()
+			// directly, and the frontend's ClusterUnreachableBoundary rendered it
+			// verbatim: a real user report cited a banner reading
+			// `Cluster unreachable — connection "https://<pag-endpoint>...": context
+			// deadline exceeded` as "one of the worst UX" they'd seen.
+			log.Printf("resilient: cluster unreachable (%s): %v", key, err)
 			resp := ResilientResponse[T]{
 				Reachable:    false,
-				ErrorMessage: err.Error(),
+				ErrorMessage: HumanizeClusterError(err),
 				HealthStatus: "unreachable",
 			}
 			if cached, ok := cache.Get(key); ok {
