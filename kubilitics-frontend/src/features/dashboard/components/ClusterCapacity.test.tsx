@@ -13,11 +13,6 @@ vi.mock('@/hooks/useActiveClusterId', () => ({
   useActiveClusterId: () => 'c1',
 }));
 
-const mockConnectionStatus = vi.fn();
-vi.mock('@/hooks/useConnectionStatus', () => ({
-  useConnectionStatus: () => mockConnectionStatus(),
-}));
-
 const mockOverview = vi.fn();
 vi.mock('@/hooks/useClusterOverview', () => ({
   useClusterOverview: () => mockOverview(),
@@ -30,7 +25,7 @@ vi.mock('@/hooks/useClusterUtilization', () => ({
 
 const mockK8sResourceList = vi.fn();
 vi.mock('@/hooks/useKubernetes', () => ({
-  useK8sResourceList: () => mockK8sResourceList(),
+  useK8sResourceList: (...args: unknown[]) => mockK8sResourceList(...args),
 }));
 
 const mockReachability = vi.fn();
@@ -41,7 +36,6 @@ vi.mock('@/hooks/useClusterReachability', () => ({
 import { ClusterCapacity } from './ClusterCapacity';
 
 function setConnectedDefaults() {
-  mockConnectionStatus.mockReturnValue({ isConnected: true });
   mockOverview.mockReturnValue({ data: undefined });
   mockClusterUtilization.mockReturnValue({ utilization: { metricsAvailable: false, cpuTotalMillicores: 0 } });
   mockK8sResourceList.mockReturnValue({ data: undefined, isLoading: false });
@@ -51,7 +45,6 @@ function setConnectedDefaults() {
 describe('ClusterCapacity — reachability gate (cluster-connection-state)', () => {
   it('shows the same "Cluster unreachable" message as the Health card when reachability says unreachable', () => {
     setConnectedDefaults();
-    mockConnectionStatus.mockReturnValue({ isConnected: false });
     mockReachability.mockReturnValue({
       status: 'unreachable', lastCheckedAt: '2026-10-12T00:10:00Z',
       lastSuccessAt: '2026-10-12T00:05:00Z', lastError: 'dial tcp: connection refused',
@@ -79,12 +72,46 @@ describe('ClusterCapacity — reachability gate (cluster-connection-state)', () 
   // a different pair of states.
   it('shows a connecting indicator, not the generic empty state, while reachability is still being determined', () => {
     setConnectedDefaults();
-    mockConnectionStatus.mockReturnValue({ isConnected: false });
     mockReachability.mockReturnValue({ status: 'connecting' });
 
     render(<TooltipProvider><ClusterCapacity /></TooltipProvider>);
 
     expect(screen.queryByText(/no clusters connected/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/cluster unreachable/i)).not.toBeInTheDocument();
+  });
+
+  // 2026-12-05: the regression this component actually shipped in
+  // production despite the tests above — reachability says 'connected'
+  // (the one signal every UI is supposed to gate on) and real node/pod
+  // data exists, but the component used to fetch that data gated on a
+  // SEPARATE, independently-computed signal (useConnectionStatus) instead
+  // of `reachability` itself. The two can disagree for a render or two
+  // around a reconnect, during which this component fell through to "No
+  // clusters connected" while ClusterHealthWidget (which never depended on
+  // that separate signal) kept showing a real score — the exact
+  // contradiction from a user report with a live PAG-connected OpenShift
+  // cluster. This test does NOT mock useConnectionStatus at all — the
+  // component must not import it, let alone depend on it.
+  it('renders real capacity data when reachability is connected, even though useConnectionStatus is never involved', () => {
+    setConnectedDefaults();
+    mockReachability.mockReturnValue({ status: 'connected', lastCheckedAt: 't', lastSuccessAt: 't' });
+    mockK8sResourceList.mockImplementation((kind: string) => {
+      if (kind === 'nodes') {
+        return {
+          data: { items: [{ status: { allocatable: { cpu: '2', memory: '4Gi', pods: '110' }, capacity: { pods: '110' } } }] },
+          isLoading: false,
+        };
+      }
+      if (kind === 'pods') {
+        return { data: { items: [{ status: { phase: 'Running' }, spec: { containers: [] } }] }, isLoading: false };
+      }
+      return { data: undefined, isLoading: false };
+    });
+
+    render(<TooltipProvider><ClusterCapacity /></TooltipProvider>);
+
+    expect(screen.queryByText(/no clusters connected/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/cluster unreachable/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/1 node/i)).toBeInTheDocument();
   });
 });

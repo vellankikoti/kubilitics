@@ -106,6 +106,23 @@ const maxConcurrentSummaryListCalls = 10
 // var, not const, so tests can shrink it without a real 20s wait.
 var clusterSummaryTimeout = 20 * time.Second
 
+// liveListTimeout bounds each INDIVIDUAL live-API fallback List call inside
+// buildClusterSummary's fan-out (used only on an informer cache miss — see
+// cachedList), independently of clusterSummaryTimeout's ceiling on the
+// WHOLE request. clusterSummaryTimeout (above) already guarantees the
+// request as a whole can't hang forever; this bounds the much more common
+// case of one kind being merely SLOW (not hung) — e.g. a large List
+// response over a high-latency link, such as an IBM Cloud Private Access
+// Gateway connection — so that one slow kind can't by itself consume most
+// of the request's budget while the other ~29 kinds wait their turn in the
+// maxConcurrentSummaryListCalls-bounded worker pool. Each live-fallback
+// call gets its OWN fresh context.WithTimeout(ctx, liveListTimeout) right
+// where it's made, not one shared clock, so a kind whose goroutine starts
+// late (pool was full) gets the same real chance as one that started
+// immediately. var, not const, so tests can shrink it like
+// clusterSummaryTimeout above.
+var liveListTimeout = 4 * time.Second
+
 // topologyCacheKey builds a cache key from the request parameters.
 func topologyCacheKey(clusterID, mode, namespace string, depth int) string {
 	return clusterID + "|" + mode + "|" + namespace + "|" + strconv.Itoa(depth)
@@ -1083,7 +1100,9 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		}
 	}
 	if nodes == nil {
-		nodes, _ = client.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		nodesCtx, nodesCancel := context.WithTimeout(ctx, liveListTimeout)
+		nodes, _ = client.Clientset.CoreV1().Nodes().List(nodesCtx, metav1.ListOptions{})
+		nodesCancel()
 	}
 	// Live fallback deliberately uses the typed Clientset (not the dynamic
 	// client/client.ListResources) — matches the pre-existing live-API
@@ -1099,7 +1118,9 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		}
 	}
 	if !haveNamespaces {
-		namespacesLive, _ = client.Clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+		namespacesCtx, namespacesCancel := context.WithTimeout(ctx, liveListTimeout)
+		namespacesLive, _ = client.Clientset.CoreV1().Namespaces().List(namespacesCtx, metav1.ListOptions{})
+		namespacesCancel()
 		if namespacesLive != nil {
 			namespaceCount = len(namespacesLive.Items)
 			haveNamespaces = true
@@ -1142,6 +1163,38 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	// a partial-data summary is never indistinguishable from a cluster that
 	// genuinely has zero of some resource type.
 	listOpts := metav1.ListOptions{}
+	// liveListTimeout bounds each INDIVIDUAL live-API fallback call below
+	// (used only on an informer cache miss — see cachedList), separately
+	// from clusterSummaryTimeout's 20s ceiling on the WHOLE request. Each
+	// g.Go block below gets its OWN fresh context.WithTimeout(ctx,
+	// liveListTimeout) right before its List call — not one context shared
+	// across all of them — so a kind whose goroutine starts late (because
+	// the worker pool was full) gets the same real chance as one that
+	// started immediately, rather than inheriting whatever's left of a
+	// single clock that started ticking at function entry.
+	//
+	// 2026-12-05: on a freshly-connected cluster, every one of these ~26
+	// kinds is a cache miss until the informer factory's initial list+watch
+	// sync finishes for ALL of them together (one shared factory — there is
+	// no cheaper per-kind warm-up to lean on here). Every one of those ~26
+	// live calls previously inherited the full remaining slice of the
+	// shared 20s ctx directly, so with maxConcurrentSummaryListCalls=10
+	// workers and ~3 waves, a single slow kind (large List response over a
+	// high-latency link, e.g. an IBM Cloud Private Access Gateway
+	// connection) could consume most of a wave's share of that budget by
+	// itself, and the overall request — polled again every 20-30s by the
+	// frontend — never got meaningfully faster as the cluster's own sync
+	// caught up, because every poll re-paid close to the same cost. Bounding
+	// each live call independently means one slow kind times out fast and
+	// is surfaced as a per-kind failure (already-existing failedListCalls/
+	// HealthReason path) instead of eating the whole request's budget;
+	// collectively this also acts as a much tighter de facto ceiling on
+	// p99 wall-clock time than 20s (worst case ~ceil(32/10) * 4s = 16s,
+	// and only that bad if EVERY kind is genuinely this slow). See
+	// docs/ai/KNOWN-ISSUES.md's slow-connect entry for the full user
+	// report this addresses. (liveListTimeout is declared package-level,
+	// alongside clusterSummaryTimeout, near the top of this file — the two
+	// sequential nodes/namespaces fallbacks above this fan-out use it too.)
 	// Deliberately NOT errgroup.WithContext: each List call's failure must
 	// stay independent (today's behavior — one resource type being slow or
 	// erroring must not cancel the other 29 in-flight calls). g.Go always
@@ -1218,8 +1271,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pods = &corev1.PodList{Items: cacheItemsAs[corev1.Pod](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		pods, err = client.Clientset.CoreV1().Pods("").List(ctx, listOpts)
+		pods, err = client.Clientset.CoreV1().Pods("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1228,8 +1283,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			deployments = &appsv1.DeploymentList{Items: cacheItemsAs[appsv1.Deployment](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		deployments, err = client.Clientset.AppsV1().Deployments("").List(ctx, listOpts)
+		deployments, err = client.Clientset.AppsV1().Deployments("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1238,8 +1295,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			services = &corev1.ServiceList{Items: cacheItemsAs[corev1.Service](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		services, err = client.Clientset.CoreV1().Services("").List(ctx, listOpts)
+		services, err = client.Clientset.CoreV1().Services("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1248,8 +1307,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			statefulsets = &appsv1.StatefulSetList{Items: cacheItemsAs[appsv1.StatefulSet](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		statefulsets, err = client.Clientset.AppsV1().StatefulSets("").List(ctx, listOpts)
+		statefulsets, err = client.Clientset.AppsV1().StatefulSets("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1258,8 +1319,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			replicasets = &appsv1.ReplicaSetList{Items: cacheItemsAs[appsv1.ReplicaSet](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		replicasets, err = client.Clientset.AppsV1().ReplicaSets("").List(ctx, listOpts)
+		replicasets, err = client.Clientset.AppsV1().ReplicaSets("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1268,8 +1331,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			daemonsets = &appsv1.DaemonSetList{Items: cacheItemsAs[appsv1.DaemonSet](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		daemonsets, err = client.Clientset.AppsV1().DaemonSets("").List(ctx, listOpts)
+		daemonsets, err = client.Clientset.AppsV1().DaemonSets("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1278,8 +1343,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			jobs = &batchv1.JobList{Items: cacheItemsAs[batchv1.Job](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		jobs, err = client.Clientset.BatchV1().Jobs("").List(ctx, listOpts)
+		jobs, err = client.Clientset.BatchV1().Jobs("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1288,8 +1355,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			cronjobs = &batchv1.CronJobList{Items: cacheItemsAs[batchv1.CronJob](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		cronjobs, err = client.Clientset.BatchV1().CronJobs("").List(ctx, listOpts)
+		cronjobs, err = client.Clientset.BatchV1().CronJobs("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1298,8 +1367,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			ingresses = &networkingv1.IngressList{Items: cacheItemsAs[networkingv1.Ingress](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		ingresses, err = client.Clientset.NetworkingV1().Ingresses("").List(ctx, listOpts)
+		ingresses, err = client.Clientset.NetworkingV1().Ingresses("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1308,8 +1379,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			ingressClasses = &networkingv1.IngressClassList{Items: cacheItemsAs[networkingv1.IngressClass](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		ingressClasses, err = client.Clientset.NetworkingV1().IngressClasses().List(ctx, listOpts)
+		ingressClasses, err = client.Clientset.NetworkingV1().IngressClasses().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1318,15 +1391,19 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			endpoints = &corev1.EndpointsList{Items: cacheItemsAs[corev1.Endpoints](cached.Items)} //nolint:staticcheck // TODO: migrate to EndpointSlice (same as topology/v2)
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		endpoints, err = client.Clientset.CoreV1().Endpoints("").List(ctx, listOpts)
+		endpoints, err = client.Clientset.CoreV1().Endpoints("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		endpointSlices, err = client.Clientset.DiscoveryV1().EndpointSlices("").List(ctx, listOpts)
+		endpointSlices, err = client.Clientset.DiscoveryV1().EndpointSlices("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1335,8 +1412,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			networkPolicies = &networkingv1.NetworkPolicyList{Items: cacheItemsAs[networkingv1.NetworkPolicy](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		networkPolicies, err = client.Clientset.NetworkingV1().NetworkPolicies("").List(ctx, listOpts)
+		networkPolicies, err = client.Clientset.NetworkingV1().NetworkPolicies("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1345,8 +1424,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			configmaps = &corev1.ConfigMapList{Items: cacheItemsAs[corev1.ConfigMap](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		configmaps, err = client.Clientset.CoreV1().ConfigMaps("").List(ctx, listOpts)
+		configmaps, err = client.Clientset.CoreV1().ConfigMaps("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1355,8 +1436,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			secrets = &corev1.SecretList{Items: cacheItemsAs[corev1.Secret](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		secrets, err = client.Clientset.CoreV1().Secrets("").List(ctx, listOpts)
+		secrets, err = client.Clientset.CoreV1().Secrets("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1365,8 +1448,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pvs = &corev1.PersistentVolumeList{Items: cacheItemsAs[corev1.PersistentVolume](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		pvs, err = client.Clientset.CoreV1().PersistentVolumes().List(ctx, listOpts)
+		pvs, err = client.Clientset.CoreV1().PersistentVolumes().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1375,8 +1460,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pvcs = &corev1.PersistentVolumeClaimList{Items: cacheItemsAs[corev1.PersistentVolumeClaim](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		pvcs, err = client.Clientset.CoreV1().PersistentVolumeClaims("").List(ctx, listOpts)
+		pvcs, err = client.Clientset.CoreV1().PersistentVolumeClaims("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1385,8 +1472,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			storageClasses = &storagev1.StorageClassList{Items: cacheItemsAs[storagev1.StorageClass](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		storageClasses, err = client.Clientset.StorageV1().StorageClasses().List(ctx, listOpts)
+		storageClasses, err = client.Clientset.StorageV1().StorageClasses().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1395,8 +1484,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			serviceAccounts = &corev1.ServiceAccountList{Items: cacheItemsAs[corev1.ServiceAccount](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		serviceAccounts, err = client.Clientset.CoreV1().ServiceAccounts("").List(ctx, listOpts)
+		serviceAccounts, err = client.Clientset.CoreV1().ServiceAccounts("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1405,8 +1496,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			roles = &rbacv1.RoleList{Items: cacheItemsAs[rbacv1.Role](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		roles, err = client.Clientset.RbacV1().Roles("").List(ctx, listOpts)
+		roles, err = client.Clientset.RbacV1().Roles("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1415,8 +1508,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			clusterRoles = &rbacv1.ClusterRoleList{Items: cacheItemsAs[rbacv1.ClusterRole](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		clusterRoles, err = client.Clientset.RbacV1().ClusterRoles().List(ctx, listOpts)
+		clusterRoles, err = client.Clientset.RbacV1().ClusterRoles().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1425,8 +1520,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			roleBindings = &rbacv1.RoleBindingList{Items: cacheItemsAs[rbacv1.RoleBinding](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		roleBindings, err = client.Clientset.RbacV1().RoleBindings("").List(ctx, listOpts)
+		roleBindings, err = client.Clientset.RbacV1().RoleBindings("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1435,8 +1532,10 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			clusterRoleBindings = &rbacv1.ClusterRoleBindingList{Items: cacheItemsAs[rbacv1.ClusterRoleBinding](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		clusterRoleBindings, err = client.Clientset.RbacV1().ClusterRoleBindings().List(ctx, listOpts)
+		clusterRoleBindings, err = client.Clientset.RbacV1().ClusterRoleBindings().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1445,22 +1544,28 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			hpas = &autoscalingv2.HorizontalPodAutoscalerList{Items: cacheItemsAs[autoscalingv2.HorizontalPodAutoscaler](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		hpas, err = client.Clientset.AutoscalingV2().HorizontalPodAutoscalers("").List(ctx, listOpts)
+		hpas, err = client.Clientset.AutoscalingV2().HorizontalPodAutoscalers("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		limitRanges, err = client.Clientset.CoreV1().LimitRanges("").List(ctx, listOpts)
+		limitRanges, err = client.Clientset.CoreV1().LimitRanges("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		resourceQuotas, err = client.Clientset.CoreV1().ResourceQuotas("").List(ctx, listOpts)
+		resourceQuotas, err = client.Clientset.CoreV1().ResourceQuotas("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
@@ -1469,29 +1574,37 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			pdbs = &policyv1.PodDisruptionBudgetList{Items: cacheItemsAs[policyv1.PodDisruptionBudget](cached.Items)}
 			return nil
 		}
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		pdbs, err = client.Clientset.PolicyV1().PodDisruptionBudgets("").List(ctx, listOpts)
+		pdbs, err = client.Clientset.PolicyV1().PodDisruptionBudgets("").List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		priorityClasses, err = client.Clientset.SchedulingV1().PriorityClasses().List(ctx, listOpts)
+		priorityClasses, err = client.Clientset.SchedulingV1().PriorityClasses().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		mutatingWebhooks, err = client.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, listOpts)
+		mutatingWebhooks, err = client.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
 	g.Go(func() error {
 		// Not informer-tracked (see Theme 4/#25) — always live.
+		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
+		defer cancel()
 		var err error
-		validatingWebhooks, err = client.Clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, listOpts)
+		validatingWebhooks, err = client.Clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(cctx, listOpts)
 		trackErr(err)
 		return nil
 	})
