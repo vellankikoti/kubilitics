@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(secure_store_env)]
+    #[serial_test::serial(process_home_env_guard)]
     fn round_trip() {
         with_temp_config(|| {
             set_secret("svc", "acc", "hello-world").unwrap();
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(secure_store_env)]
+    #[serial_test::serial(process_home_env_guard)]
     fn absent_returns_none() {
         with_temp_config(|| {
             let got = get_secret("svc", "missing").unwrap();
@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(secure_store_env)]
+    #[serial_test::serial(process_home_env_guard)]
     fn overwrite_and_delete() {
         with_temp_config(|| {
             set_secret("svc", "acc", "first").unwrap();
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(secure_store_env)]
+    #[serial_test::serial(process_home_env_guard)]
     fn multiple_namespaces_isolated() {
         with_temp_config(|| {
             set_secret("ns1", "key", "val1").unwrap();
