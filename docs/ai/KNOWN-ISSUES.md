@@ -293,3 +293,108 @@ at the next upstream release of the relevant tool.
   `docs/ai/ARCHITECTURE.md`'s goroutine-panic-recovery entry for the
   current state and how this is now mechanically checkable (CI grep for
   bare `go func(` / `go \w+\.\w+\(` outside `safego.go`/`_test.go`).
+
+- **Cluster picker shows raw, unreadable kubeconfig context names with no
+  hover tooltip (2026-12-05).** User-reported, after being embarrassed in a
+  live client demo: IBM Cloud/OpenShift clusters reached through a private
+  API gateway (PAG) register with kubeconfig context names shaped like
+  `<pag-endpoint-host>--<cluster-name>--<opaque-cluster-id>` (e.g.
+  `1457a9b2-d5ff-...-us-south.pag.appdomain.cloud--prod-au-syd-ocp--cvcjjoos0en7jeeark50`).
+  `ClusterPickerPage.tsx` and 3 identical spots in `Header.tsx`'s cluster
+  switcher rendered `identity.name` / `cluster.name` verbatim in a
+  `truncate`d span with **no `title` attribute**, so the one piece of
+  information the user actually needs (the cluster name) was buried mid-
+  string, truncated away, and unrecoverable even on hover. Root cause
+  confirmed by reading the render code directly (not assumed) — this is a
+  presentation-layer gap only; `LogicalIdentity.Name` (kubeconfig context
+  name) is load-bearing for cluster identity/dedup
+  (`kubilitics-backend/internal/cluster/identity/logical.go`'s
+  `Name + "|" + ServerURL` key), so it must never be rewritten, only
+  re-rendered. Fixed with a presentation-only helper,
+  `getFriendlyClusterName()` in
+  `kubilitics-frontend/src/lib/kubeconfigUtils.ts`: when a context name
+  matches the `<endpoint>--<name>--<id>` shape, renders `<name> · <id>`
+  (name first, id last, endpoint host dropped) and otherwise falls back to
+  the raw name unchanged; `full` (always the untouched input) is wired to
+  `title` everywhere the friendly name is used, so the complete raw name is
+  always available on hover regardless of whether the heuristic fired.
+  Wired into `ClusterPickerPage.tsx`'s card heading/avatar-initial/
+  aria-label and all 3 `displayName` sites in `Header.tsx`'s favorites /
+  environment-grouped / ungrouped cluster-switcher lists (same bug,
+  3 more instances of the identical pattern — same lesson as the
+  goroutine-panic-recovery entry above: one found instance of this class
+  always means grep for the rest). Regression test:
+  `ClusterPickerPage.test.tsx`'s "shows a friendly name for an IBM
+  Cloud/OpenShift PAG-endpoint context name..." +
+  `kubeconfigUtils.test.ts`.
+  **Follow-up (2026-12-05): stale/duplicate discovered clusters — root
+  cause and fix.** The cluster list also showed several near-duplicate
+  entries for the same physical cluster stuck in "Checking connection…" /
+  "Unknown" / "Unavailable" indefinitely. Traced (not guessed) to:
+  `discovery.Manager.Refresh()` rebuilds `discovered` by re-reading every
+  configured kubeconfig file from scratch on every refresh
+  (`cmd/server/main.go`'s `resolveKubeconfigPaths()` →
+  `KubeconfigFileSource`) — nothing ever prunes a dead/old context out of
+  it, and dedup only collapses an exact `(Name, ServerURL)` match
+  (`identity.LogicalIdentity.Key()`), so two kubeconfig entries that a
+  human recognizes as "the same cluster, just an old session" but that
+  differ in either field (very plausible for IBM Cloud's Private Access
+  Gateway, whose endpoint hostname — baked into both the context name and
+  the server URL — is reissued on each reconnect; **this specific
+  mechanism is a plausible, UNVERIFIED hypothesis, not confirmed by live
+  reproduction** — no PAG-connected cluster or the original kubeconfig
+  snapshot from the user's demo was available to click through) stay as
+  two permanently-separate rows forever. Confirmed by direct code
+  inspection: there was no way to dismiss, hide, or remove a stale
+  discovered cluster from the picker at all — `grep` across
+  `ClusterPickerPage.tsx` for remove/hide/forget/dismiss/delete returned
+  nothing.
+  Researched how Headlamp (the closest prior art — also kubeconfig-driven,
+  no login) solves this before implementing: Headlamp's desktop app lets
+  the user delete a cluster by editing the kubeconfig file directly
+  (`backend/cmd/headlamp.go`'s `deleteCluster`), gated to the single-user
+  Electron/desktop build only — never exposed in a shared/server
+  deployment, since there's no per-user account to scope a "hide" against.
+  Kubilitics has the exact same shape (Personal/Desktop vs. Team
+  Server/Helm in-cluster), so the fix mirrors Headlamp's approach instead
+  of inventing a backend "dismissed" flag or frontend-only
+  localStorage hide:
+  - `discovery.RemoveContext(path, contextName)`
+  (`kubilitics-backend/internal/cluster/discovery/kubeconfig_source.go`)
+  deletes one context from a real kubeconfig file via `clientcmd`, along
+  with its cluster/user entries only if no other remaining context still
+  references them, clears `current-context` if it pointed at the removed
+  one, and writes a best-effort timestamped backup
+  (`<path>.bak-<unixnano>`) first — there is no other copy of this file to
+  recover from, unlike every other kubeconfig write path in this codebase
+  (`AddClusterFromBytes` writes to Kubilitics' own copy under
+  `~/.kubilitics/kubeconfigs/`, never the user's real file).
+  - `PresenceHandler.RemoveKubeconfigContext`
+  (`internal/api/rest/presence_handler.go`), wired to
+  `DELETE /api/v1/presence/kubeconfig-context`, is the only caller — it
+  refuses (403) outside `ModeDesktop`/`ModeBrowser` (i.e. in
+  `config.ModeInCluster`/Team Server mode, since the backend's local
+  kubeconfig there belongs to whoever deployed it, not to a remote browser
+  user) and refuses (403) any `kubeconfig_path` not in the exact allowlist
+  the backend was itself configured to watch
+  (`resolveKubeconfigPaths()`) — the request body's path is never trusted
+  directly, which would otherwise let any caller delete an arbitrary
+  context from an arbitrary file on the backend host.
+  - Frontend: a "Remove from kubeconfig" trash-can action (guarded by
+  `isTauri()` — desktop build only, matching the user's own framing that
+  "the desktop app is the only app... it should handle based on the local
+  kubeconfig") on discovered, non-connected, kubeconfig-sourced cards in
+  `ClusterPickerPage.tsx`, behind an explicit `AlertDialog` confirmation
+  (irreversible from inside Kubilitics — the dialog says so and names the
+  re-add command, e.g. `ibmcloud oc cluster config`). Required converting
+  the card's root element from `<motion.button>` to `<motion.div
+  role="button">` so the trash-can `<button>` could nest inside it without
+  invalid button-in-button HTML.
+  Regression tests: `kubeconfig_source_remove_test.go` (5 cases: removes +
+  cleans up orphaned cluster/user, keeps a still-referenced cluster/user,
+  clears vs. preserves `current-context`, errors on a missing context,
+  writes a backup), `presence_handler_test.go` (403 in in-cluster mode,
+  403 for a path outside the allowlist, 400 for a missing field, happy
+  path removes + triggers `Manager.Refresh`), `ClusterPickerPage.test.tsx`
+  (button hidden outside desktop mode, hidden for the active cluster,
+  confirm-and-call-API happy path).

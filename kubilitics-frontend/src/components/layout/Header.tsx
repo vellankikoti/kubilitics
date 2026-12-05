@@ -69,6 +69,7 @@ import { useUIStore } from '@/stores/uiStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { toast } from '@/components/ui/sonner';
 import { cn } from '@/lib/utils';
+import { getFriendlyClusterName } from '@/lib/kubeconfigUtils';
 import { useOfflineMode } from '@/hooks/useOfflineMode';
 import { getProviderLogo } from '@/topology/icons/providerLogoMap';
 import { useQueryClient } from '@tanstack/react-query';
@@ -462,7 +463,7 @@ export function Header() {
                             {organizedClusters.favoriteClusters.map((cluster) => {
                               const ca = getClusterAppearance(cluster.id);
                               const envTag = orgEnvTags[cluster.id];
-                              const displayName = ca.alias || cluster.name;
+                              const displayName = ca.alias || getFriendlyClusterName(cluster.name).display;
                               return (
                                 <DropdownMenuItem
                                   key={cluster.id}
@@ -489,7 +490,7 @@ export function Header() {
                                     style={{ backgroundColor: envTag ? ENV_DOT_COLORS[envTag] : ca.color }}
                                   />
                                   <div className="flex-1 min-w-0">
-                                    <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap">
+                                    <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap" title={cluster.name}>
                                       {displayName}
                                       {envTag && (
                                         <span className={cn('text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full border', ENV_BADGE_CLASSES[envTag])}>
@@ -497,7 +498,7 @@ export function Header() {
                                         </span>
                                       )}
                                     </div>
-                                    <div className="text-[11px] font-bold text-muted-foreground mt-0.5">{cluster.provider ?? 'unknown'} · {cluster.context ?? cluster.name}</div>
+                                    <div className="text-[11px] font-bold text-muted-foreground mt-0.5 truncate" title={cluster.context ?? cluster.name}>{cluster.provider ?? 'unknown'} · {cluster.context ?? cluster.name}</div>
                                   </div>
                                   {cluster.id === activeCluster.id && (
                                     <div className="h-6 w-6 rounded-full bg-primary/10 flex items-center justify-center">
@@ -525,7 +526,7 @@ export function Header() {
                               </div>
                               {envClusters.map((cluster) => {
                                 const ca = getClusterAppearance(cluster.id);
-                                const displayName = ca.alias || cluster.name;
+                                const displayName = ca.alias || getFriendlyClusterName(cluster.name).display;
                                 const isFav = orgFavorites.includes(cluster.id);
                                 return (
                                   <DropdownMenuItem
@@ -553,13 +554,13 @@ export function Header() {
                                       style={{ backgroundColor: ENV_DOT_COLORS[env] }}
                                     />
                                     <div className="flex-1 min-w-0">
-                                      <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap">
+                                      <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap" title={cluster.name}>
                                         {displayName}
                                         <span className={cn('text-[8px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full border', ENV_BADGE_CLASSES[env])}>
                                           {ENV_LABELS[env]}
                                         </span>
                                       </div>
-                                      <div className="text-[11px] font-bold text-muted-foreground mt-0.5">{cluster.provider ?? 'unknown'} · {cluster.context ?? cluster.name}</div>
+                                      <div className="text-[11px] font-bold text-muted-foreground mt-0.5 truncate" title={cluster.context ?? cluster.name}>{cluster.provider ?? 'unknown'} · {cluster.context ?? cluster.name}</div>
                                     </div>
                                     {cluster.id === activeCluster.id && (
                                       <div className="h-6 w-6 rounded-full bg-primary/10 flex items-center justify-center">
@@ -583,7 +584,7 @@ export function Header() {
                             )}
                             {organizedClusters.ungrouped.map((cluster) => {
                               const ca = getClusterAppearance(cluster.id);
-                              const displayName = ca.alias || cluster.name;
+                              const displayName = ca.alias || getFriendlyClusterName(cluster.name).display;
                               const isFav = orgFavorites.includes(cluster.id);
                               return (
                                 <DropdownMenuItem
@@ -610,7 +611,7 @@ export function Header() {
                                     <div className="relative w-2.5 h-2.5 rounded-full" style={{ backgroundColor: ca.color }} />
                                   </div>
                                   <div className="flex-1 min-w-0">
-                                    <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap">
+                                    <div className="text-sm font-bold text-foreground tracking-tight flex items-center gap-2 flex-wrap" title={cluster.name}>
                                       {displayName}
                                       {cluster.provider && (
                                         <span className="text-[9px] px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-muted-foreground font-black uppercase tracking-widest rounded-full">

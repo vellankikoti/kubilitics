@@ -815,9 +815,15 @@ func main() {
 		log.Warn("initial discovery refresh failed; /api/v1/presence will start empty", "error", refreshErr.Error())
 	}
 
-	presenceHandler := rest.NewPresenceHandler(discoveryMgr)
+	// RemoveKubeconfigContext is gated to desktop/browser mode (single local
+	// user, same machine as the kubeconfig file) and restricted to exactly
+	// the paths this backend was configured to read — see
+	// docs/ai/KNOWN-ISSUES.md's "stale/duplicate cluster entries" entry and
+	// PresenceHandler.RemoveKubeconfigContext's doc comment for why.
+	presenceHandler := rest.NewPresenceHandler(discoveryMgr, resolveKubeconfigPaths(), cfg.DeploymentMode != config.ModeInCluster)
 	router.HandleFunc("/api/v1/presence", presenceHandler.GetSnapshot).Methods("GET")
 	router.HandleFunc("/api/v1/presence/events", presenceHandler.StreamEvents).Methods("GET")
+	router.HandleFunc("/api/v1/presence/kubeconfig-context", presenceHandler.RemoveKubeconfigContext).Methods("DELETE")
 
 	// When AddCluster / RemoveCluster / reconnect happens on the REST
 	// handler, rebuild the presence snapshot so /api/v1/presence exposes

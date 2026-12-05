@@ -10,10 +10,20 @@ vi.mock('react-router-dom', async (orig) => {
   return { ...actual, useNavigate: () => navigateMock };
 });
 
+const { removeKubeconfigContextMock, isTauriState } = vi.hoisted(() => ({
+  removeKubeconfigContextMock: vi.fn(),
+  isTauriState: { value: false },
+}));
 vi.mock('@/services/api/clusters', async (orig) => {
   const actual = await orig<typeof import('@/services/api/clusters')>();
-  return { ...actual, addCluster: vi.fn(), addClusterWithUpload: vi.fn() };
+  return {
+    ...actual,
+    addCluster: vi.fn(),
+    addClusterWithUpload: vi.fn(),
+    removeKubeconfigContext: removeKubeconfigContextMock,
+  };
 });
+vi.mock('@/lib/tauri', () => ({ isTauri: () => isTauriState.value }));
 
 import { ClusterPickerPage } from './ClusterPickerPage';
 import {
@@ -33,6 +43,8 @@ describe('ClusterPickerPage', () => {
   beforeEach(() => {
     __resetForTest();
     navigateMock.mockReset();
+    removeKubeconfigContextMock.mockReset();
+    isTauriState.value = false;
   });
 
   it('renders one card per available cluster', () => {
@@ -48,6 +60,23 @@ describe('ClusterPickerPage', () => {
     renderPicker();
     expect(screen.getByText('prod')).toBeInTheDocument();
     expect(screen.getByText('dev')).toBeInTheDocument();
+  });
+
+  it('shows a friendly name for an IBM Cloud/OpenShift PAG-endpoint context name, with the full raw name as a hover tooltip', () => {
+    const raw =
+      '1457a9b2-d5ff-4df2-8643-b1976d4fe80e-1.us-south.pag.appdomain.cloud--prod-au-syd-ocp--cvcjjoos0en7jeeark50';
+    useClusterPresenceStore.setState({
+      discovered: [{ identity: { name: raw, serverUrl: 'https://c107-e.us-south.containers.cloud.ibm.com:32337' }, source: 'kubeconfig' }],
+      registered: [],
+      connected: [],
+      isReady: true,
+    });
+    renderPicker();
+    const friendly = screen.getByText('prod-au-syd-ocp · cvcjjoos0en7jeeark50');
+    expect(friendly).toBeInTheDocument();
+    expect(friendly).toHaveAttribute('title', raw);
+    // The raw noisy context name is no longer the visible heading text.
+    expect(screen.queryByText(raw)).not.toBeInTheDocument();
   });
 
   it('clicking a registered+connected cluster sets active identity and navigates to /dashboard', () => {
@@ -433,5 +462,75 @@ describe('ClusterPickerPage', () => {
     expect(cards).toHaveLength(2);
     expect(screen.getByText('added')).toBeInTheDocument();
     expect(screen.getByText('never-added')).toBeInTheDocument();
+  });
+
+  it('does not show a "remove from kubeconfig" affordance outside the desktop app', () => {
+    isTauriState.value = false;
+    useClusterPresenceStore.setState({
+      discovered: [{
+        identity: { name: 'dead-context', serverUrl: 'https://dead.example' },
+        source: 'kubeconfig',
+        kubeconfig_path: '/Users/koti/.kube/config',
+      }],
+      registered: [],
+      connected: [],
+      isReady: true,
+    });
+    renderPicker();
+    expect(screen.queryByLabelText(/Remove dead-context from kubeconfig/)).not.toBeInTheDocument();
+  });
+
+  it('removing a discovered kubeconfig cluster: confirms, calls the API with the right path+context, and refreshes', async () => {
+    isTauriState.value = true;
+    useClusterPresenceStore.setState({
+      discovered: [{
+        identity: { name: 'dead-context', serverUrl: 'https://dead.example' },
+        source: 'kubeconfig',
+        kubeconfig_path: '/Users/koti/.kube/config',
+      }],
+      registered: [],
+      connected: [],
+      isReady: true,
+    });
+    removeKubeconfigContextMock.mockResolvedValue(undefined);
+    renderPicker();
+
+    fireEvent.click(screen.getByLabelText('Remove dead-context from kubeconfig'));
+    expect(screen.getByText('Remove this cluster from your kubeconfig?')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from kubeconfig' }));
+
+    await vi.waitFor(() => {
+      expect(removeKubeconfigContextMock).toHaveBeenCalledWith(
+        expect.any(String),
+        '/Users/koti/.kube/config',
+        'dead-context',
+      );
+    });
+  });
+
+  it('never shows the remove affordance for the currently-connected cluster', () => {
+    isTauriState.value = true;
+    useClusterPresenceStore.setState({
+      discovered: [{
+        identity: { name: 'active-one', serverUrl: 'https://active.example' },
+        source: 'kubeconfig',
+        kubeconfig_path: '/Users/koti/.kube/config',
+      }],
+      registered: [{
+        identity: { name: 'active-one', serverUrl: 'https://active.example' }, source: 'kubeconfig',
+        registered_at: '2026-01-01T00:00:00Z', reachable: true,
+        last_checked_at: '2026-01-01T00:00:05Z', session_id: 'uuid-active',
+      }],
+      connected: [{
+        identity: { name: 'active-one', serverUrl: 'https://active.example' }, source: 'kubeconfig',
+        registered_at: '2026-01-01T00:00:00Z', reachable: true,
+        last_checked_at: '2026-01-01T00:00:05Z', session_id: 'uuid-active',
+        connected_at: '2026-01-01T00:00:06Z',
+      }],
+      isReady: true,
+    });
+    renderPicker();
+    expect(screen.queryByLabelText(/Remove active-one from kubeconfig/)).not.toBeInTheDocument();
   });
 });

@@ -15,14 +15,26 @@ import {
   FileCode2,
   CheckCircle2,
   X,
+  Trash2,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { BrandLogo } from '@/components/BrandLogo';
 import { cn } from '@/lib/utils';
+import { isTauri } from '@/lib/tauri';
 
 import { useClusterPresenceStore, useActiveCluster } from '@/stores/clusterPresenceStore';
 import { getEffectiveBackendBaseUrl, useBackendConfigStore } from '@/stores/backendConfigStore';
@@ -33,8 +45,8 @@ import type {
   RegisteredCluster,
 } from '@/types/resilient';
 import { logicalIdentityKey } from '@/types/resilient';
-import { addCluster, addClusterWithUpload } from '@/services/api/clusters';
-import { parseKubeconfigContexts, bytesToBase64 } from '@/lib/kubeconfigUtils';
+import { addCluster, addClusterWithUpload, removeKubeconfigContext } from '@/services/api/clusters';
+import { parseKubeconfigContexts, bytesToBase64, getFriendlyClusterName } from '@/lib/kubeconfigUtils';
 import { toast } from 'sonner';
 import { getProviderLogo, getProviderLabel } from '@/topology/icons/providerLogoMap';
 
@@ -254,6 +266,31 @@ export function ClusterPickerPage() {
     } catch { /* best-effort */ }
   }, [backendUrl, applySnap]);
 
+  // ── Remove a dead/duplicate kubeconfig context ────────────────────────────
+  // Desktop-only (mirrors Headlamp's own desktop-only cluster deletion — see
+  // docs/ai/KNOWN-ISSUES.md's "stale/duplicate cluster entries" entry): there
+  // is no account to "hide" a discovered-but-unregistered cluster against in
+  // Personal mode, so the only real dismissal is removing the context from
+  // the kubeconfig file itself, which the backend also refuses outside
+  // desktop/browser deployment mode.
+  const [clusterToRemove, setClusterToRemove] = useState<MergedCluster | null>(null);
+  const [isRemoving, setIsRemoving] = useState(false);
+
+  const handleRemoveConfirmed = useCallback(async () => {
+    if (!clusterToRemove?.kubeconfigPath) return;
+    setIsRemoving(true);
+    try {
+      await removeKubeconfigContext(backendUrl, clusterToRemove.kubeconfigPath, clusterToRemove.identity.name);
+      toast.success(`Removed ${getFriendlyClusterName(clusterToRemove.identity.name).display} from your kubeconfig`);
+      setClusterToRemove(null);
+      await refreshSnapshot();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to remove cluster context');
+    } finally {
+      setIsRemoving(false);
+    }
+  }, [clusterToRemove, backendUrl, refreshSnapshot]);
+
   const handlePick = useCallback(async (c: MergedCluster) => {
     const key = logicalIdentityKey(c.identity);
     if (pendingKey === key) return;
@@ -465,24 +502,37 @@ export function ClusterPickerPage() {
                 const logo = getProviderLogo(c.provider);
                 const label = getProviderLabel(c.provider);
                 const isPending = pendingKey === key;
+                const friendlyName = getFriendlyClusterName(c.identity.name);
+                // Removing permanently edits the user's real kubeconfig file
+                // (RemoveContext in the backend), so it's desktop-only, only
+                // for kubeconfig-sourced entries, and never for the cluster
+                // currently connected — see handleRemoveConfirmed above.
+                const canRemove = isTauri() && c.source === 'kubeconfig' && !c.isConnected && !!c.kubeconfigPath;
                 return (
-                  <motion.button
+                  <motion.div
                     key={key}
-                    type="button"
-                    onClick={() => { void handlePick(c); }}
-                    disabled={pendingKey !== null}
+                    role="button"
+                    tabIndex={pendingKey !== null ? -1 : 0}
+                    onClick={() => { if (pendingKey === null) void handlePick(c); }}
+                    onKeyDown={(e) => {
+                      if (pendingKey !== null) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handlePick(c);
+                      }
+                    }}
                     initial={{ opacity: 0, y: 4 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.18 }}
                     className={cn(
-                      'w-full text-left flex items-center gap-4 px-4 py-3.5 rounded-xl border',
+                      'w-full text-left flex items-center gap-4 px-4 py-3.5 rounded-xl border cursor-pointer',
                       'transition-all duration-150',
                       isPending
                         ? 'border-primary/40 bg-primary/5'
                         : 'border-border/50 bg-card hover:border-primary/30 hover:bg-muted/30 hover:shadow-[var(--shadow-1)]',
                       pendingKey !== null && !isPending && 'opacity-50 cursor-not-allowed',
                     )}
-                    aria-label={`Open cluster ${c.identity.name}`}
+                    aria-label={`Open cluster ${friendlyName.display}`}
                     data-testid="cluster-picker-card"
                   >
                     {/* Provider logo */}
@@ -490,7 +540,7 @@ export function ClusterPickerPage() {
                       <div className="h-10 w-10 rounded-xl bg-muted/50 border border-border/40 flex items-center justify-center overflow-hidden">
                         {logo
                           ? <img src={logo} alt={label} className="h-6 w-6 object-contain" />
-                          : <span className="text-sm font-bold text-muted-foreground">{c.identity.name.slice(0, 1).toUpperCase()}</span>
+                          : <span className="text-sm font-bold text-muted-foreground">{friendlyName.display.slice(0, 1).toUpperCase()}</span>
                         }
                       </div>
                       <span
@@ -506,14 +556,24 @@ export function ClusterPickerPage() {
                     {/* Info */}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-foreground truncate">{c.identity.name}</span>
+                        <span
+                          className="text-sm font-semibold text-foreground truncate"
+                          title={friendlyName.full}
+                        >
+                          {friendlyName.display}
+                        </span>
                         {c.isConnected && (
                           <Badge variant="secondary" className="bg-primary/10 text-primary border-primary/20 text-[10px] px-1.5 shrink-0">
                             Active
                           </Badge>
                         )}
                       </div>
-                      <div className="text-xs font-mono text-muted-foreground truncate mt-0.5">{c.identity.serverUrl}</div>
+                      <div
+                        className="text-xs font-mono text-muted-foreground truncate mt-0.5"
+                        title={c.identity.serverUrl}
+                      >
+                        {c.identity.serverUrl}
+                      </div>
                       {/* Always-visible status text — the colored dot above
                           previously only explained itself on hover, which is
                           exactly the "even if cluster not connected it says
@@ -531,8 +591,20 @@ export function ClusterPickerPage() {
                     <div className="shrink-0 flex items-center gap-1.5">
                       <Badge variant="outline" className="font-normal text-[10px] px-1.5">{sourceBadgeLabel(c.source)}</Badge>
                       {isPending && <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />}
+                      {canRemove && (
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); setClusterToRemove(c); }}
+                          disabled={pendingKey !== null}
+                          className="shrink-0 p-1 rounded-md text-muted-foreground/60 hover:text-destructive hover:bg-destructive/10 transition-colors disabled:pointer-events-none disabled:opacity-40"
+                          aria-label={`Remove ${friendlyName.display} from kubeconfig`}
+                          title="Remove from kubeconfig — this is a dead or duplicate context, not this device's active cluster"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
-                  </motion.button>
+                  </motion.div>
                 );
               })
             )}
@@ -736,6 +808,38 @@ export function ClusterPickerPage() {
           Add Cluster
         </Button>
       </div>
+
+      {/* Remove-from-kubeconfig confirmation — this edits the user's real
+          kubeconfig file (see removeKubeconfigContext's doc comment), so it
+          gets the same explicit confirm-dialog treatment as Fleet's
+          "Remove cluster from fleet?" dialog, not a silent one-click action. */}
+      <AlertDialog open={!!clusterToRemove} onOpenChange={(open) => { if (!open) setClusterToRemove(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove this cluster from your kubeconfig?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently deletes{' '}
+              <span className="font-semibold text-foreground">
+                {clusterToRemove ? getFriendlyClusterName(clusterToRemove.identity.name).display : ''}
+              </span>{' '}
+              from <span className="font-mono text-xs">{clusterToRemove?.kubeconfigPath}</span>. Use this for dead or
+              duplicate entries that never come back online — Kubilitics cannot undo this. To get the cluster back
+              later, re-run whatever CLI originally added it (e.g. <span className="font-mono text-xs">ibmcloud oc cluster config</span>,{' '}
+              <span className="font-mono text-xs">aws eks update-kubeconfig</span>).
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isRemoving}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => { void handleRemoveConfirmed(); }}
+              disabled={isRemoving}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {isRemoving ? 'Removing…' : 'Remove from kubeconfig'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

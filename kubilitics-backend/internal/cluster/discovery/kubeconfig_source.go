@@ -12,6 +12,7 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/cluster/identity"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/safego"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/clientcmd/api"
 )
 
 // KubeconfigFileSource reads cluster contexts from one or more kubeconfig
@@ -139,6 +140,74 @@ func (s *KubeconfigFileSource) Watch(ctx context.Context) (<-chan DiscoveryEvent
 func (s *KubeconfigFileSource) isRelevant(path string) bool {
 	for _, p := range s.paths {
 		if path == p {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveContext deletes one named context from the kubeconfig file at path,
+// along with its referenced cluster/user entries IF no other remaining
+// context still references them. This mutates the user's real kubeconfig
+// file (the one kubectl/oc/aws/ibmcloud CLIs also read and write) — unlike
+// every other write path in this codebase (AddClusterFromBytes writes to
+// Kubilitics' OWN copy under ~/.kubilitics/kubeconfigs/), there is no other
+// copy to recover from, so a timestamped backup (<path>.bak-<unixnano>) is
+// written first on a best-effort basis.
+//
+// This exists so a user can permanently dismiss a dead/duplicate discovered
+// cluster from the picker (docs/ai/KNOWN-ISSUES.md's "stale/duplicate
+// cluster entries" entry) — mirroring Headlamp's desktop-only "delete
+// cluster" behavior, which removes the context from the kubeconfig file
+// directly rather than hiding it in app-local state, since there is no
+// server-side account for Kubilitics' desktop/personal mode to hide it in
+// either. Callers MUST gate this to desktop/browser deployment mode and
+// MUST restrict path to the backend's own configured kubeconfig path list
+// — never an arbitrary caller-supplied path — see
+// PresenceHandler.RemoveKubeconfigContext.
+func RemoveContext(path, contextName string) error {
+	cfg, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	kctx, ok := cfg.Contexts[contextName]
+	if !ok {
+		return fmt.Errorf("context %q not found in %s", contextName, path)
+	}
+
+	if raw, readErr := os.ReadFile(path); readErr == nil {
+		backupPath := fmt.Sprintf("%s.bak-%d", path, time.Now().UnixNano())
+		if writeErr := os.WriteFile(backupPath, raw, 0600); writeErr != nil {
+			log.Printf("kubeconfig RemoveContext: backup %s failed (continuing anyway): %v", backupPath, writeErr)
+		}
+	}
+
+	delete(cfg.Contexts, contextName)
+	if cfg.CurrentContext == contextName {
+		cfg.CurrentContext = ""
+	}
+	if !clusterStillReferenced(cfg, kctx.Cluster) {
+		delete(cfg.Clusters, kctx.Cluster)
+	}
+	if !userStillReferenced(cfg, kctx.AuthInfo) {
+		delete(cfg.AuthInfos, kctx.AuthInfo)
+	}
+
+	return clientcmd.WriteToFile(*cfg, path)
+}
+
+func clusterStillReferenced(cfg *api.Config, clusterName string) bool {
+	for _, c := range cfg.Contexts {
+		if c.Cluster == clusterName {
+			return true
+		}
+	}
+	return false
+}
+
+func userStillReferenced(cfg *api.Config, userName string) bool {
+	for _, c := range cfg.Contexts {
+		if c.AuthInfo == userName {
 			return true
 		}
 	}

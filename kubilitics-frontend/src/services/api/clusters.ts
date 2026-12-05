@@ -166,6 +166,31 @@ export async function addClusterWithUpload(
 }
 
 /**
+ * DELETE /api/v1/presence/kubeconfig-context — permanently remove one
+ * context from a real kubeconfig file (desktop/personal mode only; the
+ * backend rejects this in in-cluster/Team Server mode and for any path it
+ * wasn't itself configured to read — see
+ * docs/ai/KNOWN-ISSUES.md's "stale/duplicate cluster entries" entry).
+ * Use this to let a user permanently dismiss a dead/duplicate
+ * discovered-but-never-registered cluster from the picker — there is no
+ * softer "hide" option for these, since they don't have a backend row to
+ * flag, only the kubeconfig context itself.
+ */
+export async function removeKubeconfigContext(
+  baseUrl: string,
+  kubeconfigPath: string,
+  contextName: string
+): Promise<void> {
+  await backendRequest<void>(baseUrl, 'presence/kubeconfig-context', {
+    method: 'DELETE',
+    body: JSON.stringify({
+      kubeconfig_path: kubeconfigPath,
+      context_name: contextName,
+    }),
+  });
+}
+
+/**
  * POST /api/v1/clusters/{clusterId}/reconnect — reset circuit breaker and rebuild K8s client.
  * Returns updated cluster (status "connected" on success).
  * Call this when a cluster shows status "error" to recover without restarting the backend.
