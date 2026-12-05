@@ -479,43 +479,74 @@ at the next upstream release of the relevant tool.
   same "must not leak Go/network internals" bar, not just "returns some
   string."
 
-- **Follow-up (2026-12-05, UNVERIFIED — could not reproduce live): why
-  first connect to a PAG-style cluster takes minutes, not seconds, and
-  feels flaky.** Same user report: "after connecting and clicking retry
-  and waiting for more than 5 minutes I got some details... but
-  disappeared again," contrasted with Headlamp feeling instant on the
-  same cluster. Traced the concrete mechanism (code-read, not live-tested
-  — no PAG-connected cluster or Headlamp side-by-side available this
-  session): `buildClusterSummary` (`internal/api/rest/handler.go`,
-  `GetClusterSummary`'s fetch half) fans out roughly 26 separate List
-  calls to build one dashboard summary, bounded by a 20s
-  `clusterSummaryTimeout` ceiling per attempt. Each resource kind prefers
-  its informer cache (`im.HasSynced()`), but explicitly falls back to a
-  **live round-trip List call against the API server** whenever that
-  kind's informer hasn't finished its initial sync yet — confirmed by
-  reading the `if nodes == nil { nodes, _ = client.Clientset...List(...) }`
-  fallback directly. On a brand-new connection to a high-latency
-  PAG-fronted cluster, every one of ~26 informers has to complete its own
-  initial LIST+WATCH sync before `HasSynced()` is true; until each one
-  does, every dashboard summary request pays a live round-trip for that
-  kind, which can itself approach or exceed the 20s ceiling over a slow
-  link — producing exactly the observed pattern: repeated timeouts,
-  eventual partial success once some informers finish warming up, no
-  single moment where the dashboard "becomes" reliable. This is
-  structurally different from Headlamp's model (resources are fetched
-  lazily, per page/resource kind, never blocked behind one eager
-  ~26-way fan-out for a single landing-page summary) — that is the most
-  likely reason the same cluster feels instant there and glacial here,
-  though this was not confirmed by instrumenting a real connection.
-  **Not fixed in this pass — this is an architecture question, not a
-  patch:** candidate directions (not decided): (a) return the summary
-  with per-kind partial data immediately and let not-yet-synced kinds
-  fill in asynchronously instead of blocking the whole response on the
-  slowest kind; (b) surface informer sync progress ("12/26 resource
-  caches ready") instead of an undifferentiated spinner so a slow-but-
-  working connection doesn't look identical to a broken one; (c)
-  pre-warm informers for a newly-added cluster in the background at
-  registration time rather than on first dashboard visit. Needs a
-  dedicated investigation session with either a live high-latency
-  cluster or an artificially-throttled one to confirm the mechanism
-  before committing to a direction.
+- **Follow-up (2026-12-05): why first connect to a PAG-style cluster took
+  minutes, not seconds, and felt flaky — root-caused and bounded.** Same
+  user report: "after connecting and clicking retry and waiting for more
+  than 5 minutes I got some details... but disappeared again," contrasted
+  with Headlamp feeling instant on the same cluster.
+  **First hypothesis, checked and corrected before shipping anything:**
+  initially suspected `cachedList`'s pre-check (`im.HasSynced()`, a single
+  flag for ALL ~26 kinds) was wrongly blocking kinds whose OWN informer
+  had already finished syncing, since a per-kind check (`kindSynced`)
+  already exists in `internal/k8s/informer.go`. Reading `kindSynced`
+  closely disproved this: the ~26 kinds `buildClusterSummary` fetches are
+  ALL on the one main `SharedInformerFactory` (per-kind independence via
+  `auxByKind` only exists for APIService/VerticalPodAutoscaler/
+  ResourceSlice/DeviceClass — none of which this summary uses), so
+  `kindSynced()` for every one of these 26 kinds falls through to the same
+  `im.HasSynced()` this file already checked. Removing that pre-check
+  would have been a no-op dressed up as a fix; reverted before committing
+  anything, specifically so as not to repeat the "patched one symptom,
+  not the real one" pattern this project has hit before.
+  **Actual root cause, confirmed by reading `buildClusterSummary`
+  directly:** each of the ~26-32 live-API fallback `.List(ctx, listOpts)`
+  calls (used whenever the shared informer factory hasn't finished its
+  one combined initial sync yet — exactly the state of a brand-new
+  connection) inherited `ctx` directly — the SAME context bounded only by
+  `clusterSummaryTimeout` (20s) for the ENTIRE request. With
+  `maxConcurrentSummaryListCalls = 10` and ~30 calls needing ~3 worker-pool
+  waves, a single slow kind (large List response over the PAG link's
+  latency) could consume most of a wave's share of that 20s budget by
+  itself — and since the frontend re-polls on an interval, every poll
+  re-paid close to the same cost for as long as the factory's initial sync
+  was still warming up, matching the reported pattern exactly (repeated
+  near-20s waits, data appearing then disappearing, no single moment the
+  dashboard "became" reliable).
+  **Fix:** added `liveListTimeout` (`internal/api/rest/handler.go`, a
+  package `var` beside `clusterSummaryTimeout` so tests can shrink it the
+  same way), 4 seconds, bounding each INDIVIDUAL live-fallback call
+  independently of the whole request's 20s ceiling — each of the 32 call
+  sites (30 in the `g.Go` fan-out plus the 2 sequential nodes/namespaces
+  fallbacks before it) now opens its own fresh
+  `context.WithTimeout(ctx, liveListTimeout)` right where it's made, not
+  one shared clock, so a kind whose goroutine starts late (worker pool was
+  full) gets the same real budget as one that started immediately. A kind
+  that times out is already handled by the existing partial-result
+  contract (`failedListCalls` → `HealthReason`) — no new fallback behavior
+  invented, same as `clusterSummaryTimeout`'s own precedent. This is
+  complementary to, not a replacement for, `clusterSummaryTimeout`
+  (`docs/BUILDCLUSTERSUMMARY-FANOUT-INVESTIGATION.md`'s Phase A fix),
+  which bounds a kind that hangs forever; `liveListTimeout` bounds the
+  much more common case of a kind that's merely slow.
+  Regression test:
+  `handler_live_list_timeout_test.go`'s
+  `TestBuildClusterSummary_LiveListTimeoutBoundsOneSlowKindIndependentlyOfClusterSummaryTimeout`
+  — sets `clusterSummaryTimeout` to a generous 5s and `liveListTimeout` to
+  50ms, against a permanently-blocked pods List call, and asserts the
+  request completes in well under 1s (proving `liveListTimeout`, not the
+  outer bound, is what stopped the wait) while nodes/services — concurrent
+  calls that were never blocked — still return real data. Confirmed clean
+  under `go test -race` and the full existing `handler_summary_fanout_test.go`
+  suite (the prior hung-forever tests) still passes unmodified.
+  **Still not addressed (separate, larger architecture question, correctly
+  out of scope for a bounded fix):** Headlamp's model fetches resources
+  lazily per page, never blocking one eager ~26-kind fan-out behind a
+  single landing-page summary; this fix bounds the WORST-CASE latency
+  tightly but doesn't change the eager-fan-out shape itself. If the
+  dashboard still feels slow to first-paint after this (as opposed to
+  "slow once in a while when it retries"), that's the next place to
+  look — candidate directions noted here for whoever picks it up: partial/
+  incremental summary responses, a visible informer-sync-progress
+  indicator instead of an undifferentiated spinner, or pre-warming
+  informers at cluster-registration time instead of on first dashboard
+  visit.
