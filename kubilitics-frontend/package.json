@@ -10,7 +10,8 @@
     "postcss-selector-parser": "7.1.6",
     "@storybook/addon-essentials": {
       "uuid": "13.0.2"
-    }
+    },
+    "cross-spawn": "7.1.2"
   },
   "scripts": {
     "dev": "vite",
