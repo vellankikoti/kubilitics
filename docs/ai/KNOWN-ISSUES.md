@@ -1541,3 +1541,40 @@ at the next upstream release of the relevant tool.
   Full backend suite (`go build`/`vet`/`test -race`, all 69 packages) and
   frontend (`tsc`, `vitest run` — 141 files / 1117 tests, 1 skipped)
   clean.
+
+- **The sidebar and health score now read the SAME canonical reachability
+  signal everything else already used (2026-12-06, same investigation as
+  the P0 above).** `useClusterReachability.ts` already existed and is
+  explicitly documented as "THE ONLY HOOK ANY UI MAY GATE ON" for cluster
+  reachability — `ClusterHealthWidget`/`ClusterCapacity` already used it.
+  `useResourceCounts` (the sidebar) and `useHealthScore` did not: each
+  derived its OWN separate reachability fact from a DIFFERENT endpoint
+  (`/summary`'s own `reachable` field for the sidebar; `/overview`'s data
+  presence for health) instead of the shared `/presence`-derived signal.
+  Two independently-computed answers to the same question can disagree —
+  exactly the mechanism behind the user's reported contradictions. Fixed
+  by making both hooks additionally gate on `useClusterReachability`'s
+  status: for the sidebar, a non-`'connected'` canonical status now vetoes
+  `/summary`'s own `reachable:true` the same way `reachable:false` already
+  did; for health, `'connecting'`/`'unknown'` canonical status is folded
+  into `isLoading`. A quick competitor-UX check (Aptakube, closed-source —
+  confirmed via its own changelog, not guessed) independently reinforces
+  the same principle: their v1.22.2 merged two previously-separate
+  overview pages into one "Health page," and v1.22.3 explicitly
+  distinguishes connection-state from data-loading-state as two separate
+  signals rather than conflating "no data yet" with "unreachable" — the
+  same distinction this fix and the P0 above both lean on.
+  Regression tests: a new case in `useResourceCounts.test.ts` (canonical
+  hook says unreachable while `/summary` still claims reachable — counts
+  fall back to last-known-good) and the existing `useHealthScore`
+  suites updated to mock the now-required `useClusterReachability`
+  dependency. Full frontend suite (`tsc`, `vitest run` — 141 files/1118
+  tests, 1 skipped) clean.
+  **Still open** (unchanged from the P0 entry above): this does not
+  unify the 3-4 independent BACKEND health/count computation engines
+  (`buildClusterSummary`, `OverviewCache`, `overview.go`'s raw fallback,
+  `intelligence/health`) into one — it closes the gap where the
+  FRONTEND had access to one canonical signal and some consumers simply
+  weren't using it. A true backend-side unification is the next, larger
+  step if this class of bug recurs through a path these two fixes don't
+  cover.

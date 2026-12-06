@@ -18,6 +18,7 @@ import { useParams } from 'react-router-dom';
 import { useK8sResourceList, type KubernetesResource, type ResourceList, type ResourceType } from './useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
+import { useClusterReachability } from '@/hooks/useClusterReachability';
 import { useProjectStore } from '@/stores/projectStore';
 import { useResilientQuery } from './useResilientQuery';
 import type { BackendClusterSummary } from '@/services/api/types';
@@ -288,7 +289,20 @@ export function useResourceCounts(): {
   // could not reach the cluster (apiserver down / kubeconfig rotated /
   // network blip). Treat it the same as a disconnected state — prefer the
   // last-known-good counts and never overwrite the sidebar with fake zeros.
-  const summaryReachable = summaryQuery.data?.reachable !== false;
+  //
+  // User-reported regression (2026-12-06): this sidebar derived its own
+  // "is it reachable" fact from /summary's own `reachable` field — a
+  // SEPARATE computation from useClusterReachability (fed by /presence),
+  // the hook ClusterHealthWidget/ClusterCapacity already treat as "THE
+  // ONLY HOOK ANY UI MAY GATE ON" for this question. Two independently-
+  // computed answers to the same question can disagree, which is exactly
+  // how a sidebar badge showed a real cached count while the dashboard
+  // correctly said unreachable. canonicalReachability folds the ONE
+  // shared source in as an additional veto: even if /summary's own flag
+  // says reachable, a non-'connected' canonical status still falls back
+  // to last-known-good, the same way !summaryReachable already does.
+  const canonicalReachability = useClusterReachability(activeClusterId ?? undefined);
+  const summaryReachable = summaryQuery.data?.reachable !== false && canonicalReachability.status === 'connected';
   const summaryStale = summaryQuery.data?.stale === true;
 
   const counts = useMemo<ResourceCounts>(() => {

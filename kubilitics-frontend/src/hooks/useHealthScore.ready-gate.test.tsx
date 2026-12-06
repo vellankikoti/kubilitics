@@ -28,6 +28,12 @@ vi.mock('@/stores/backendConfigStore', () => ({
 
 vi.mock('@/hooks/useActiveClusterId', () => ({ useActiveClusterId: () => 'test-cluster-id' }));
 
+// This file isolates the `ready` flag's effect specifically — reachability
+// is fixed to 'connected' throughout so it can't interfere with that.
+vi.mock('@/hooks/useClusterReachability', () => ({
+  useClusterReachability: () => ({ status: 'connected' as const }),
+}));
+
 vi.mock('@/hooks/useClusterSummary', () => ({
   useClusterSummary: () => ({ data: undefined, isLoading: false, isError: false }),
 }));

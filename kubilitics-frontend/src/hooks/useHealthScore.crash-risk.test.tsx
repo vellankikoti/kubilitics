@@ -28,6 +28,10 @@ vi.mock('@/stores/backendConfigStore', () => ({
 
 vi.mock('@/hooks/useActiveClusterId', () => ({ useActiveClusterId: () => 'test-cluster-id' }));
 
+vi.mock('@/hooks/useClusterReachability', () => ({
+  useClusterReachability: () => ({ status: 'connected' as const }),
+}));
+
 vi.mock('@/hooks/useClusterSummary', () => ({
   useClusterSummary: () => ({ data: undefined, isLoading: false, isError: false }),
 }));
