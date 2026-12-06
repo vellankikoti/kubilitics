@@ -8,6 +8,7 @@ import { useClusterOverview } from './useClusterOverview';
 import { getEvents } from '@/services/backendApiClient';
 
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
+import { useClusterReachability } from '@/hooks/useClusterReachability';
 export interface HealthScore {
   score: number;
   grade: 'A' | 'B' | 'C' | 'D' | 'F';
@@ -56,6 +57,14 @@ export function useHealthScore(): HealthScore {
   const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
   const currentClusterId = useActiveClusterId();
   const clusterId = currentClusterId ?? undefined;
+  // The ONE canonical "is this cluster reachable right now" signal — see
+  // useClusterReachability.ts's own header comment. Gating on it here
+  // (in addition to this hook's own overview/pods/nodes-derived signals)
+  // is what stops the health score from disagreeing with
+  // ClusterHealthWidget/ClusterCapacity, which already gate on it
+  // directly: all three now trace back to the same underlying fact
+  // instead of each deriving their own from a different endpoint.
+  const canonicalReachability = useClusterReachability(clusterId);
 
   // Backend path: reuse cached summary + overview queries (no extra requests)
   const summaryQuery = useClusterSummary(clusterId);
@@ -82,11 +91,6 @@ export function useHealthScore(): HealthScore {
     staleTime: 60_000,
   });
 
-  const isLoading = !!activeCluster
-    && (isBackendConfigured && overviewQuery.isLoading && !overviewQuery.data)
-    && (podsList.isLoading && !podsList.data)
-    && (nodesList.isLoading && !nodesList.data);
-
   // `core` below falls back to direct pods/nodes/events computation whenever
   // the backend overview path isn't actually usable (not configured, or
   // configured but failed) — so isError must reflect whichever path is
@@ -96,6 +100,31 @@ export function useHealthScore(): HealthScore {
   // mode no matter how badly podsList/nodesList failed — silently
   // rendering a perfect "Grade A" health score on a fully-failed fetch.
   const usingBackendHealthPath = isBackendConfigured && !!overviewQuery.data?.health;
+
+  // User-reported regression (2026-12-06): a Dashboard showed "100, Grade A,
+  // Good State" directly beside "0 nodes, 0 active pods" for the same
+  // cluster. Root cause: the backend's overview response during its
+  // informers' initial sync is a fixed placeholder (100/Grade A/healthy,
+  // all-zero counts), not a computed result — `ready === false` marks it.
+  // Checking `=== false` (not `!ready`) is deliberate: an older cached
+  // response or a non-overview-backed path has `ready` as `undefined`,
+  // which must NOT be treated the same as a confirmed "still warming up."
+  const overviewNotReady = usingBackendHealthPath && overviewQuery.data?.ready === false;
+  // 'connecting'/'unknown' are legitimately "still figuring this out," not
+  // an error — treat the same as loading. 'unreachable'/'error' are
+  // handled by ClusterHealthWidget's own separate reachability gate
+  // (unaffected by this hook's isLoading/isError); this hook only needs
+  // to avoid presenting a confident score while reachability is still
+  // being established.
+  const canonicalNotYetConnected =
+    canonicalReachability.status === 'connecting' || canonicalReachability.status === 'unknown';
+
+  const isLoading = !!activeCluster
+    && ((isBackendConfigured && overviewQuery.isLoading && !overviewQuery.data)
+      && (podsList.isLoading && !podsList.data)
+      && (nodesList.isLoading && !nodesList.data)
+      || overviewNotReady
+      || canonicalNotYetConnected);
   const isError = !!activeCluster
     && !usingBackendHealthPath
     && (podsList.isError || nodesList.isError);

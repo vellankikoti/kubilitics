@@ -18,6 +18,7 @@ import { useParams } from 'react-router-dom';
 import { useK8sResourceList, type KubernetesResource, type ResourceList, type ResourceType } from './useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
+import { useClusterReachability } from '@/hooks/useClusterReachability';
 import { useProjectStore } from '@/stores/projectStore';
 import { useResilientQuery } from './useResilientQuery';
 import type { BackendClusterSummary } from '@/services/api/types';
@@ -288,7 +289,20 @@ export function useResourceCounts(): {
   // could not reach the cluster (apiserver down / kubeconfig rotated /
   // network blip). Treat it the same as a disconnected state — prefer the
   // last-known-good counts and never overwrite the sidebar with fake zeros.
-  const summaryReachable = summaryQuery.data?.reachable !== false;
+  //
+  // User-reported regression (2026-12-06): this sidebar derived its own
+  // "is it reachable" fact from /summary's own `reachable` field — a
+  // SEPARATE computation from useClusterReachability (fed by /presence),
+  // the hook ClusterHealthWidget/ClusterCapacity already treat as "THE
+  // ONLY HOOK ANY UI MAY GATE ON" for this question. Two independently-
+  // computed answers to the same question can disagree, which is exactly
+  // how a sidebar badge showed a real cached count while the dashboard
+  // correctly said unreachable. canonicalReachability folds the ONE
+  // shared source in as an additional veto: even if /summary's own flag
+  // says reachable, a non-'connected' canonical status still falls back
+  // to last-known-good, the same way !summaryReachable already does.
+  const canonicalReachability = useClusterReachability(activeClusterId ?? undefined);
+  const summaryReachable = summaryQuery.data?.reachable !== false && canonicalReachability.status === 'connected';
   const summaryStale = summaryQuery.data?.stale === true;
 
   const counts = useMemo<ResourceCounts>(() => {
@@ -308,7 +322,22 @@ export function useResourceCounts(): {
     if (isBackendConfigured && summaryQuery.data) {
       // Use the single summary response for key counts; for the rest, use the fetched counts
       const s = summaryQuery.data;
+      // User-reported regression (2026-12-06): on a real ~1788-pod OpenShift
+      // cluster, the sidebar showed a real Deployments count next to a Pods
+      // count of 0 — the backend's /summary response was `reachable: true`
+      // (the cluster IS reachable) while the pods informer cache simply
+      // hadn't finished its first sync yet, or its live fallback had timed
+      // out. The response's own zero for that kind was indistinguishable
+      // from "this cluster genuinely has zero pods." incomplete_kinds names
+      // exactly which kinds in THIS response aren't confirmed-current — for
+      // those, keep showing the last confirmed-good value for that kind
+      // specifically (not the fresh zero, and not every OTHER kind's cached
+      // value too) rather than silently overwriting good data with a guess.
+      const incompleteKindNames = new Set(s.incomplete_kinds ?? []);
       const getCount = (key: keyof ResourceCounts, data: ResourceList<KubernetesResource> | undefined) => {
+        if (incompleteKindNames.has(key)) {
+          return lastRealCountsRef.current?.[key] ?? 0;
+        }
         // Map summary keys to ResourceCounts keys
         const summaryMap: Partial<Record<keyof ResourceCounts, keyof typeof s>> = {
           pods: 'pod_count',

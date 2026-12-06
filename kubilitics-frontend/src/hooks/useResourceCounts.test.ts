@@ -17,9 +17,17 @@ let mockK8sData: Record<string, unknown> = {};
 let summaryCalledWith: string | undefined = undefined;
 let summaryEndpointCalledWith: string | undefined = undefined;
 let mockBackendBaseUrl = 'http://localhost:8190';
+// Defaults to 'connected' so every pre-existing test (none of which cares
+// about useClusterReachability specifically) keeps its prior behavior;
+// the dedicated tests below override this per-case.
+let mockReachabilityStatus: 'connected' | 'unreachable' | 'connecting' | 'unknown' | 'error' = 'connected';
 
 vi.mock('@/hooks/useConnectionStatus', () => ({
   useConnectionStatus: () => ({ isConnected: mockIsConnected }),
+}));
+
+vi.mock('@/hooks/useClusterReachability', () => ({
+  useClusterReachability: () => ({ status: mockReachabilityStatus }),
 }));
 
 vi.mock('@/stores/backendConfigStore', () => ({
@@ -136,6 +144,7 @@ beforeEach(() => {
   summaryCalledWith = undefined;
   summaryEndpointCalledWith = undefined;
   mockBackendBaseUrl = 'http://localhost:8190';
+  mockReachabilityStatus = 'connected';
 });
 
 // ============================================================================
@@ -416,6 +425,73 @@ describe('useResourceCounts — unreachable robustness', () => {
     // data is authoritative enough that we flag it via `stale`, not via
     // usingClientCache.
     expect(result.current.usingClientCache).toBe(false);
+  });
+
+  // User-reported regression (2026-12-06): on a real ~1788-pod OpenShift
+  // cluster, the sidebar showed a real Deployments count directly beside a
+  // Pods count of 0 — reachable was true the whole time, but the backend's
+  // pods cache hadn't finished syncing yet (or its live fallback failed),
+  // and that one kind's zero overwrote the sidebar's own cached real value
+  // while every OTHER kind's real value stayed intact. incomplete_kinds
+  // names exactly which kind(s) in a response aren't confirmed-current, so
+  // getCount can keep showing that ONE kind's last good value instead of a
+  // confident fresh zero, without touching any other kind.
+  it('preserves only the specific kind named in incomplete_kinds, not the whole response', () => {
+    mockIsConnected = true;
+    mockIsBackendConfigured = true;
+    mockCurrentClusterId = 'test-cluster';
+    // Step 1: a fully-synced poll — both kinds get real values cached.
+    mockSummaryData = { pod_count: 1788, deployment_count: 230, node_count: 3 };
+    const { rerender, result } = renderHook(() => useResourceCounts());
+    expect(result.current.counts.pods).toBe(1788);
+    expect(result.current.counts.deployments).toBe(230);
+
+    // Step 2: pods' cache goes cold again (reachable stays true — the
+    // cluster itself is fine, just this one kind isn't confirmed right
+    // now), deployments is still fully confirmed and genuinely changed.
+    mockSummaryData = {
+      pod_count: 0,
+      deployment_count: 240,
+      node_count: 3,
+      // @ts-expect-error test stub allows string[] here
+      incomplete_kinds: ['pods'],
+    };
+    rerender();
+
+    expect(result.current.reachable).toBe(true);
+    // Pods: NOT the fresh zero — the last confirmed-good value.
+    expect(result.current.counts.pods).toBe(1788);
+    // Deployments: genuinely not incomplete — the fresh, updated value.
+    expect(result.current.counts.deployments).toBe(240);
+  });
+
+  // User-reported regression (2026-12-06): the sidebar derived "is this
+  // cluster reachable" from /summary's own `reachable` field — a SEPARATE
+  // computation from useClusterReachability (the hook's own header comment
+  // calls it "THE ONLY HOOK ANY UI MAY GATE ON" for this question, and
+  // ClusterHealthWidget/ClusterCapacity already use it directly). Two
+  // independently-computed answers to the same question can disagree.
+  // This proves the canonical hook now acts as an additional veto: even
+  // when /summary's own flag says reachable, a non-'connected' canonical
+  // status still falls back to last-known-good counts.
+  it('falls back to last-known counts when the canonical reachability hook disagrees with /summary', () => {
+    mockIsConnected = true;
+    mockIsBackendConfigured = true;
+    mockCurrentClusterId = 'test-cluster';
+    mockReachabilityStatus = 'connected';
+    mockSummaryData = { pod_count: 25, deployment_count: 6, node_count: 2 };
+
+    const { rerender, result } = renderHook(() => useResourceCounts());
+    expect(result.current.counts.pods).toBe(25);
+
+    // /summary still claims reachable (no reachable:false field at all),
+    // but the canonical presence-derived signal says otherwise — e.g. an
+    // IAM token rotation the /summary poll hasn't caught up to yet.
+    mockReachabilityStatus = 'unreachable';
+    rerender();
+
+    expect(result.current.counts.pods).toBe(25); // last-known-good, not a fresh/misleading value
+    expect(result.current.reachable).toBe(false);
   });
 
   it('fires the summary query when backendBaseUrl is "" (same-origin dev/in-cluster browser)', () => {

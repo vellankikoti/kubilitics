@@ -82,6 +82,10 @@ vi.mock('@/hooks/useConnectionStatus', () => ({
   useConnectionStatus: () => mockUseConnectionStatus(),
 }));
 
+vi.mock('@/hooks/useClusterReachability', () => ({
+  useClusterReachability: () => ({ status: 'connected' as const }),
+}));
+
 // ── Service layer boundary ──────────────────────────────────────────────────
 function makeDeployment(name: string, replicas = 3) {
   return {

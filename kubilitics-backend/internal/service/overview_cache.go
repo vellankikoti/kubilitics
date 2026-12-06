@@ -130,7 +130,12 @@ func (c *OverviewCache) GetOverview(clusterID string) (*models.ClusterOverview, 
 	if entry.overview == nil {
 		return nil, false
 	}
-	return entry.overview, true
+	// Clone under the lock — a caller holding the bare pointer and reading
+	// its fields after this function returns (lock released) races against
+	// every informer event handler mutating the same struct in place.
+	// Caught directly by `go test -race`, not assumed: see
+	// ClusterOverview.Clone's doc comment.
+	return entry.overview.Clone(), true
 }
 
 // StartClusterCache initializes and starts informers for a cluster.
@@ -156,6 +161,10 @@ func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string,
 	entry.mu.Lock()
 	entry.informer = im
 	entry.overview = &models.ClusterOverview{
+		// This is a PLACEHOLDER, not a computed result — Ready stays false
+		// until the informers below finish their initial sync. See
+		// ClusterOverview.Ready's doc comment for why that distinction
+		// has to survive all the way to the frontend.
 		Health: models.OverviewHealth{
 			Score:     100,
 			Grade:     "A",
@@ -166,6 +175,7 @@ func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string,
 		Counts:    models.OverviewCounts{},
 		PodStatus: models.OverviewPodStatus{},
 		Alerts:    models.OverviewAlerts{Top3: []models.OverviewAlert{}},
+		Ready:     false,
 	}
 	entry.podPhases = make(map[string]corev1.PodPhase)
 	entry.podMetrics = make(map[string]podMetricsSnapshot)
@@ -210,6 +220,24 @@ func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string,
 		}()
 		if err := im.Start(ctx); err != nil {
 			fmt.Printf("Error starting informers for cluster %s: %v\n", clusterID, err)
+		}
+		// Flip the placeholder to a real result once the main factory has
+		// actually finished its initial sync — regardless of whether
+		// Start() itself returned an error (CRD/aux sync can fail or time
+		// out independently; im.HasSynced() reflects the main factory
+		// specifically, which is what Counts/Health are computed from).
+		// If this is still false here (Start() timed out after
+		// initialSyncTimeout and is now retrying in the background),
+		// runPodCountReconciliation's periodic tick re-checks and flips
+		// it once the retry eventually succeeds — see there.
+		if im.HasSynced() {
+			c.reconcilePodCountsFromStore(clusterID)
+			entry.mu.Lock()
+			if entry.overview != nil {
+				entry.overview.Ready = true
+			}
+			entry.mu.Unlock()
+			c.notifyStream(clusterID)
 		}
 	}()
 
@@ -266,6 +294,28 @@ func (c *OverviewCache) safeReconcilePodCountsFromStore(clusterID string) {
 		}
 	}()
 	c.reconcilePodCountsFromStore(clusterID)
+	// Safety net for StartClusterCache's own Ready flip: if the initial
+	// im.Start() timed out (initialSyncTimeout, 2 minutes) and is still
+	// retrying in the background, this periodic tick is what eventually
+	// notices the retry succeeded and clears the stale placeholder —
+	// without this, a cluster whose first sync attempt timed out would
+	// show Ready=false (the honest "still loading" state, a real
+	// improvement over before) but then NEVER flip to true even once the
+	// background retry actually completes.
+	if entry, ok := c.getEntry(clusterID); ok {
+		entry.mu.Lock()
+		alreadyReady := entry.overview != nil && entry.overview.Ready
+		informer := entry.informer
+		entry.mu.Unlock()
+		if !alreadyReady && informer != nil && informer.HasSynced() {
+			entry.mu.Lock()
+			if entry.overview != nil {
+				entry.overview.Ready = true
+			}
+			entry.mu.Unlock()
+			c.notifyStream(clusterID)
+		}
+	}
 }
 
 // reconcilePodCountsFromStore rebuilds Counts.Pods, the Running/Pending/
@@ -385,34 +435,7 @@ func (c *OverviewCache) notifyStream(clusterID string) {
 	}
 	// Deep-copy the overview under the lock to avoid sending a shared pointer
 	// that may be concurrently modified by another informer event handler.
-	healthCopy := ov.Health
-	// Deep-copy Breakdown map
-	if ov.Health.Breakdown != nil {
-		healthCopy.Breakdown = make(map[string]int, len(ov.Health.Breakdown))
-		for k, v := range ov.Health.Breakdown {
-			healthCopy.Breakdown[k] = v
-		}
-	}
-	// Deep-copy Findings slice
-	if len(ov.Health.Findings) > 0 {
-		healthCopy.Findings = make([]models.OverviewHealthFinding, len(ov.Health.Findings))
-		copy(healthCopy.Findings, ov.Health.Findings)
-	}
-	snapshot := &models.ClusterOverview{
-		Health:    healthCopy,
-		Counts:    ov.Counts,
-		PodStatus: ov.PodStatus,
-		Alerts: models.OverviewAlerts{
-			Warnings: ov.Alerts.Warnings,
-			Critical: ov.Alerts.Critical,
-			Top3:     make([]models.OverviewAlert, len(ov.Alerts.Top3)),
-		},
-	}
-	copy(snapshot.Alerts.Top3, ov.Alerts.Top3)
-	if ov.Utilization != nil {
-		u := *ov.Utilization
-		snapshot.Utilization = &u
-	}
+	snapshot := ov.Clone()
 	entry.mu.RUnlock()
 
 	for ch := range listeners {
