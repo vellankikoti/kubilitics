@@ -1244,9 +1244,27 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 	var g errgroup.Group
 	g.SetLimit(maxConcurrentSummaryListCalls)
 	var failedListCalls int32
-	trackErr := func(err error) {
+	var incompleteKindsMu sync.Mutex
+	var incompleteKinds []string
+	// trackErr now also records WHICH kind failed/is still cold — not just a
+	// count. User-reported regression (2026-12-06): a resource kind whose
+	// informer cache hadn't finished its first sync (or whose live fallback
+	// timed out — both land here) silently produced a confident zero count,
+	// indistinguishable from "this cluster genuinely has none." On a small
+	// local cluster that cold window is sub-second and invisible; on a real
+	// ~1788-pod OpenShift cluster over a slower link it can last minutes,
+	// and every consumer (sidebar badge, health score, capacity card) took
+	// the zero at face value — one showed "100% healthy" from an empty pod
+	// list, another showed "0 active pods" next to a sidebar badge reading
+	// a real cached count for a different kind. IncompleteKinds lets every
+	// frontend consumer tell "confirmed zero" apart from "don't know yet"
+	// for each kind individually, instead of only at the whole-cluster level.
+	trackErr := func(kind string, err error) {
 		if err != nil {
 			atomic.AddInt32(&failedListCalls, 1)
+			incompleteKindsMu.Lock()
+			incompleteKinds = append(incompleteKinds, kind)
+			incompleteKindsMu.Unlock()
 		}
 	}
 
@@ -1319,14 +1337,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("pods", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		pods, err = client.Clientset.CoreV1().Pods("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("pods", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1341,14 +1359,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("deployments", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		deployments, err = client.Clientset.AppsV1().Deployments("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("deployments", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1363,14 +1381,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("services", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		services, err = client.Clientset.CoreV1().Services("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("services", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1385,14 +1403,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("statefulsets", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		statefulsets, err = client.Clientset.AppsV1().StatefulSets("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("statefulsets", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1407,14 +1425,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("replicasets", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		replicasets, err = client.Clientset.AppsV1().ReplicaSets("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("replicasets", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1429,14 +1447,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("daemonsets", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		daemonsets, err = client.Clientset.AppsV1().DaemonSets("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("daemonsets", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1451,14 +1469,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("jobs", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		jobs, err = client.Clientset.BatchV1().Jobs("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("jobs", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1473,14 +1491,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("cronjobs", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		cronjobs, err = client.Clientset.BatchV1().CronJobs("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("cronjobs", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1495,14 +1513,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("ingresses", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		ingresses, err = client.Clientset.NetworkingV1().Ingresses("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("ingresses", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1517,14 +1535,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("ingressclasses", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		ingressClasses, err = client.Clientset.NetworkingV1().IngressClasses().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("ingressclasses", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1539,14 +1557,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("endpoints", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		endpoints, err = client.Clientset.CoreV1().Endpoints("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("endpoints", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1555,7 +1573,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		endpointSlices, err = client.Clientset.DiscoveryV1().EndpointSlices("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("endpointslices", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1570,14 +1588,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("networkpolicies", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		networkPolicies, err = client.Clientset.NetworkingV1().NetworkPolicies("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("networkpolicies", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1592,14 +1610,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("configmaps", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		configmaps, err = client.Clientset.CoreV1().ConfigMaps("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("configmaps", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1614,14 +1632,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("secrets", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		secrets, err = client.Clientset.CoreV1().Secrets("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("secrets", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1636,14 +1654,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("persistentvolumes", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		pvs, err = client.Clientset.CoreV1().PersistentVolumes().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("persistentvolumes", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1658,14 +1676,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("persistentvolumeclaims", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		pvcs, err = client.Clientset.CoreV1().PersistentVolumeClaims("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("persistentvolumeclaims", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1680,14 +1698,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("storageclasses", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		storageClasses, err = client.Clientset.StorageV1().StorageClasses().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("storageclasses", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1702,14 +1720,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("serviceaccounts", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		serviceAccounts, err = client.Clientset.CoreV1().ServiceAccounts("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("serviceaccounts", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1724,14 +1742,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("roles", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		roles, err = client.Clientset.RbacV1().Roles("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("roles", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1746,14 +1764,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("clusterroles", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		clusterRoles, err = client.Clientset.RbacV1().ClusterRoles().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("clusterroles", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1768,14 +1786,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("rolebindings", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		roleBindings, err = client.Clientset.RbacV1().RoleBindings("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("rolebindings", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1790,14 +1808,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("clusterrolebindings", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		clusterRoleBindings, err = client.Clientset.RbacV1().ClusterRoleBindings().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("clusterrolebindings", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1812,14 +1830,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("horizontalpodautoscalers", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		hpas, err = client.Clientset.AutoscalingV2().HorizontalPodAutoscalers("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("horizontalpodautoscalers", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1828,7 +1846,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		limitRanges, err = client.Clientset.CoreV1().LimitRanges("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("limitranges", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1837,7 +1855,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		resourceQuotas, err = client.Clientset.CoreV1().ResourceQuotas("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("resourcequotas", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1852,14 +1870,14 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		// — that's what made first-connect summaries take minutes
 		// over a high-latency link; see docs/ai/KNOWN-ISSUES.md.
 		if im != nil {
-			trackErr(errCacheNotYetSynced)
+			trackErr("poddisruptionbudgets", errCacheNotYetSynced)
 			return nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, liveListTimeout)
 		defer cancel()
 		var err error
 		pdbs, err = client.Clientset.PolicyV1().PodDisruptionBudgets("").List(cctx, listOpts)
-		trackErr(err)
+		trackErr("poddisruptionbudgets", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1868,7 +1886,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		priorityClasses, err = client.Clientset.SchedulingV1().PriorityClasses().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("priorityclasses", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1877,7 +1895,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		mutatingWebhooks, err = client.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("mutatingwebhookconfigurations", err)
 		return nil
 	})
 	g.Go(func() error {
@@ -1886,7 +1904,7 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 		defer cancel()
 		var err error
 		validatingWebhooks, err = client.Clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(cctx, listOpts)
-		trackErr(err)
+		trackErr("validatingwebhookconfigurations", err)
 		return nil
 	})
 	_ = g.Wait() // always nil — see note above; failures are tracked via failedListCalls, not errgroup's own error path
@@ -2312,6 +2330,11 @@ func (h *Handler) buildClusterSummary(ctx context.Context, r *http.Request) (*mo
 			summary.HealthReason = summary.HealthReason + " | " + note
 		}
 	}
+	incompleteKindsMu.Lock()
+	if len(incompleteKinds) > 0 {
+		summary.IncompleteKinds = append([]string(nil), incompleteKinds...)
+	}
+	incompleteKindsMu.Unlock()
 	return summary, nil
 }
 

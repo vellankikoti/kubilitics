@@ -1442,3 +1442,102 @@ at the next upstream release of the relevant tool.
   the canonical `> 70`). Now both call the canonical implementation.
   Full backend suite (`go build`/`vet`/`test -race` on the touched
   packages) and frontend `tsc` clean.
+
+- **P0 — dashboard showed contradictory, misleading states on a real
+  enterprise OpenShift cluster, found and fixed live (2026-12-06).**
+  User-reported with screenshots from a real ~1788-pod OpenShift cluster
+  (IBM Cloud-hosted, IAM token auth) — none of this reproduced on the
+  local `kind` clusters this project's own testing had used up to this
+  point:
+  - Dashboard's "Cluster Health" card read "100, Grade A, Good State"
+    directly beside "Cluster Capacity: 0 nodes, 0 active pods" — for the
+    same cluster, same moment.
+  - A later screenshot of the same session showed BOTH cards correctly
+    saying "Cluster unreachable — never successfully reached," while the
+    sidebar's per-resource-kind badges showed a confusing mix: some kinds
+    at 0 (Pods, ReplicaSets — the cluster's two highest-cardinality kinds)
+    sitting beside others showing real, large numbers (Deployments: 230,
+    StatefulSets: 28, DaemonSets: 24, Jobs: 170, CronJobs: 35).
+  - A Pods page visited directly showed "0 pods / No Pods found" despite
+    the sidebar badge having shown "Pods 1788" minutes earlier.
+  **Two distinct, confirmed root causes — not guessed, each traced to the
+  exact line and reproduced with a dedicated regression test:**
+  1. **`OverviewCache.StartClusterCache`** (`internal/service/
+     overview_cache.go`) seeds `entry.overview` with a fixed placeholder
+     (`Score:100, Grade:"A", Status:"healthy"`, all-zero `Counts`) the
+     INSTANT a cluster connects — before its informers have synced a
+     single object — and `GetOverview` returned it immediately with
+     `ok=true`, no signal telling it apart from a genuinely-computed
+     result. On a tiny local test cluster, real data overwrites this
+     placeholder within milliseconds (invisible); on a real ~1788-pod
+     cluster the window is long enough to see, and this placeholder's
+     literal values are exactly "100, Grade A, Good State" + "0 nodes, 0
+     active pods" from the first screenshot. Fixed: added `ClusterOverview
+     .Ready bool`, false at placeholder creation, flipped true only once
+     `im.HasSynced()` (checked right after the informer-start goroutine's
+     `im.Start()` returns, with a periodic-reconciliation-tick safety net
+     for the case where the initial sync itself timed out and succeeded
+     later via the background retry). `overview.go`'s separate raw-fallback
+     path sets `Ready: true` unconditionally — it makes fresh live List
+     calls every time, never a cached placeholder. Frontend:
+     `useHealthScore` now treats `overviewQuery.data?.ready === false`
+     (checked with `=== false`, not `!ready`, so an older cached response
+     missing the field isn't wrongly trusted) the same as still-loading,
+     so `ClusterHealthWidget` shows its existing loading state instead of
+     the fabricated score. Regression tests:
+     `overview_cache_ready_test.go` (placeholder is Ready:false
+     immediately, flips true once a fake clientset's near-instant sync
+     completes) and `useHealthScore.ready-gate.test.tsx` (the hook reports
+     `isLoading:true` while `ready:false`, the real score once it flips).
+     **A second, real concurrency bug found via `-race` while fixing
+     this, not assumed**: `GetOverview` returned the live, mutable
+     `*ClusterOverview` pointer directly — any caller reading its fields
+     after the lock was released raced against every informer event
+     handler mutating the same struct in place (the streaming/notify path
+     already worked around this with its own manual deep-copy; the main
+     `GetOverview` path, used by the primary `/overview` HTTP handler,
+     did not). Fixed with a reusable `ClusterOverview.Clone()` method,
+     used by both `GetOverview` and the streaming path (replacing its
+     duplicated manual copy code). Confirmed via `go test -race`: failed
+     before the fix, clean after, full `internal/service` suite still
+     green.
+  2. **Sidebar per-kind count mixing (`internal/api/rest/handler.go`'s
+     `buildClusterSummary`, `useResourceCounts.ts`)**: the architecture-
+     level "skip live fallback when cache is cold" fix shipped earlier
+     this release (see above) made a resource kind whose informer hadn't
+     finished its first sync (or whose live fallback failed/timed out)
+     return a confident, indistinguishable-from-real **zero** — on a tiny
+     cluster this cold window is sub-second and invisible; on the real
+     ~1788-pod cluster it's long enough that users saw it. `trackErr` now
+     records WHICH kind failed/is cold (not just a count), surfaced as a
+     new `ClusterSummary.IncompleteKinds []string` field. `useResourceCounts
+     .ts`'s `getCount` now checks each kind against `incomplete_kinds`
+     individually — for a listed kind, it keeps showing that ONE kind's
+     last confirmed-good cached value instead of the fresh (possibly
+     zero) one, while every OTHER kind in the same response still updates
+     normally. This is what stops a real Deployments count from sitting
+     beside a stale-looking Pods zero: each kind's data now has its own
+     independent "is this confirmed" signal instead of the whole response
+     being trusted or distrusted as one unit. Regression tests:
+     `handler_incomplete_kinds_test.go` (a cold cache names "pods" in
+     IncompleteKinds while Reachable stays true) and a new case in
+     `useResourceCounts.test.ts` (only the specific kind named in
+     `incomplete_kinds` is preserved from cache; every other kind's fresh
+     value comes through).
+  **What this does NOT yet fully close**: this is two concrete, verified
+  fixes for the exact mechanisms behind the reported screenshots — not a
+  full architectural unification of every independent health/count
+  computation path. A Headlamp-source comparison done as part of this
+  investigation confirmed the deeper structural gap: Headlamp has exactly
+  one function that derives a cluster's displayable status from one typed
+  error shape, and one query-key convention (cluster id always in a fixed
+  position) that every cache read/write/invalidation obeys — Kubilitics
+  still has at least 3-4 independent health/count computation paths
+  (`buildClusterSummary`'s own health calc, `OverviewCache`'s event-
+  sourced hot path, `overview.go`'s raw-fallback path, and `intelligence/
+  health.ComputeHealthReport`) that could in principle still disagree
+  with each other in ways these two fixes don't cover. Flagged here as
+  the real next step, not silently left implied-fixed.
+  Full backend suite (`go build`/`vet`/`test -race`, all 69 packages) and
+  frontend (`tsc`, `vitest run` — 141 files / 1117 tests, 1 skipped)
+  clean.

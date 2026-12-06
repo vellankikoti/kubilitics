@@ -308,7 +308,22 @@ export function useResourceCounts(): {
     if (isBackendConfigured && summaryQuery.data) {
       // Use the single summary response for key counts; for the rest, use the fetched counts
       const s = summaryQuery.data;
+      // User-reported regression (2026-12-06): on a real ~1788-pod OpenShift
+      // cluster, the sidebar showed a real Deployments count next to a Pods
+      // count of 0 — the backend's /summary response was `reachable: true`
+      // (the cluster IS reachable) while the pods informer cache simply
+      // hadn't finished its first sync yet, or its live fallback had timed
+      // out. The response's own zero for that kind was indistinguishable
+      // from "this cluster genuinely has zero pods." incomplete_kinds names
+      // exactly which kinds in THIS response aren't confirmed-current — for
+      // those, keep showing the last confirmed-good value for that kind
+      // specifically (not the fresh zero, and not every OTHER kind's cached
+      // value too) rather than silently overwriting good data with a guess.
+      const incompleteKindNames = new Set(s.incomplete_kinds ?? []);
       const getCount = (key: keyof ResourceCounts, data: ResourceList<KubernetesResource> | undefined) => {
+        if (incompleteKindNames.has(key)) {
+          return lastRealCountsRef.current?.[key] ?? 0;
+        }
         // Map summary keys to ResourceCounts keys
         const summaryMap: Partial<Record<keyof ResourceCounts, keyof typeof s>> = {
           pods: 'pod_count',

@@ -418,6 +418,44 @@ describe('useResourceCounts — unreachable robustness', () => {
     expect(result.current.usingClientCache).toBe(false);
   });
 
+  // User-reported regression (2026-12-06): on a real ~1788-pod OpenShift
+  // cluster, the sidebar showed a real Deployments count directly beside a
+  // Pods count of 0 — reachable was true the whole time, but the backend's
+  // pods cache hadn't finished syncing yet (or its live fallback failed),
+  // and that one kind's zero overwrote the sidebar's own cached real value
+  // while every OTHER kind's real value stayed intact. incomplete_kinds
+  // names exactly which kind(s) in a response aren't confirmed-current, so
+  // getCount can keep showing that ONE kind's last good value instead of a
+  // confident fresh zero, without touching any other kind.
+  it('preserves only the specific kind named in incomplete_kinds, not the whole response', () => {
+    mockIsConnected = true;
+    mockIsBackendConfigured = true;
+    mockCurrentClusterId = 'test-cluster';
+    // Step 1: a fully-synced poll — both kinds get real values cached.
+    mockSummaryData = { pod_count: 1788, deployment_count: 230, node_count: 3 };
+    const { rerender, result } = renderHook(() => useResourceCounts());
+    expect(result.current.counts.pods).toBe(1788);
+    expect(result.current.counts.deployments).toBe(230);
+
+    // Step 2: pods' cache goes cold again (reachable stays true — the
+    // cluster itself is fine, just this one kind isn't confirmed right
+    // now), deployments is still fully confirmed and genuinely changed.
+    mockSummaryData = {
+      pod_count: 0,
+      deployment_count: 240,
+      node_count: 3,
+      // @ts-expect-error test stub allows string[] here
+      incomplete_kinds: ['pods'],
+    };
+    rerender();
+
+    expect(result.current.reachable).toBe(true);
+    // Pods: NOT the fresh zero — the last confirmed-good value.
+    expect(result.current.counts.pods).toBe(1788);
+    // Deployments: genuinely not incomplete — the fresh, updated value.
+    expect(result.current.counts.deployments).toBe(240);
+  });
+
   it('fires the summary query when backendBaseUrl is "" (same-origin dev/in-cluster browser)', () => {
     // Regression: in Vite dev on localhost AND in the in-cluster browser
     // install, backendBaseUrl is deliberately "" — it means "call /api/*

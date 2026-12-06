@@ -186,6 +186,13 @@ func (h *Handler) GetClusterOverview(w http.ResponseWriter, r *http.Request) {
 			Top3:     top3,
 		},
 		Utilization: util,
+		// This path makes fresh, live List calls right above (not a cached
+		// placeholder) — degraded=true already covers the partial-failure
+		// case via HealthStatus, so Ready is unconditionally true: there is
+		// no "still warming up" state for this fallback the way there is
+		// for OverviewCache's hot path (see ClusterOverview.Ready's doc
+		// comment).
+		Ready: true,
 	}
 
 	respondJSON(w, http.StatusOK, overview)

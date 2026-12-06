@@ -82,11 +82,6 @@ export function useHealthScore(): HealthScore {
     staleTime: 60_000,
   });
 
-  const isLoading = !!activeCluster
-    && (isBackendConfigured && overviewQuery.isLoading && !overviewQuery.data)
-    && (podsList.isLoading && !podsList.data)
-    && (nodesList.isLoading && !nodesList.data);
-
   // `core` below falls back to direct pods/nodes/events computation whenever
   // the backend overview path isn't actually usable (not configured, or
   // configured but failed) — so isError must reflect whichever path is
@@ -96,6 +91,22 @@ export function useHealthScore(): HealthScore {
   // mode no matter how badly podsList/nodesList failed — silently
   // rendering a perfect "Grade A" health score on a fully-failed fetch.
   const usingBackendHealthPath = isBackendConfigured && !!overviewQuery.data?.health;
+
+  // User-reported regression (2026-12-06): a Dashboard showed "100, Grade A,
+  // Good State" directly beside "0 nodes, 0 active pods" for the same
+  // cluster. Root cause: the backend's overview response during its
+  // informers' initial sync is a fixed placeholder (100/Grade A/healthy,
+  // all-zero counts), not a computed result — `ready === false` marks it.
+  // Checking `=== false` (not `!ready`) is deliberate: an older cached
+  // response or a non-overview-backed path has `ready` as `undefined`,
+  // which must NOT be treated the same as a confirmed "still warming up."
+  const overviewNotReady = usingBackendHealthPath && overviewQuery.data?.ready === false;
+
+  const isLoading = !!activeCluster
+    && ((isBackendConfigured && overviewQuery.isLoading && !overviewQuery.data)
+      && (podsList.isLoading && !podsList.data)
+      && (nodesList.isLoading && !nodesList.data)
+      || overviewNotReady);
   const isError = !!activeCluster
     && !usingBackendHealthPath
     && (podsList.isError || nodesList.isError);

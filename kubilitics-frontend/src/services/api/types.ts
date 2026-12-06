@@ -111,6 +111,14 @@ export interface BackendClusterSummary {
    *  omitted/0 when no informer cache exists yet for this cluster. */
   informer_caches_synced?: number;
   informer_caches_total?: number;
+  /** Resource kinds (lowercase, e.g. "pods", "replicasets") whose count in
+   *  THIS response is not confirmed current — the kind's cache hadn't
+   *  finished its first sync yet, or its live-API fallback failed/timed
+   *  out. `reachable` can still be true while specific kinds are
+   *  incomplete. Every consumer of a per-kind count (sidebar badges,
+   *  health score, capacity card) must treat a kind listed here as
+   *  "unknown right now," never as a confirmed zero. */
+  incomplete_kinds?: string[];
 }
 
 /** Cluster overview shape from GET /api/v1/clusters/{clusterId}/overview (dashboard snapshot). */
@@ -143,6 +151,18 @@ export interface ClusterOverview {
     cpu_cores: number;
     memory_gib: number;
   };
+  /** False for the brief window between a cluster's informers starting and
+   *  their first full sync completing — during that window `health`/
+   *  `counts` are a fixed placeholder (100/Grade A/healthy, all zeros),
+   *  not a real computed result. User-reported regression (2026-12-06):
+   *  a Dashboard showed "100, Grade A, Good State" directly beside "0
+   *  nodes, 0 active pods" for the same cluster because nothing told the
+   *  placeholder apart from a genuine result. The backend always sends
+   *  this field now, but it's typed optional here so an older cached
+   *  response or a test fixture missing it is ALSO correctly treated as
+   *  not-confirmed — consumers must check `=== true`, never `!== false`,
+   *  so `undefined` doesn't get silently trusted as ready. */
+  ready?: boolean;
 }
 
 /** Workloads overview from GET /api/v1/clusters/{clusterId}/workloads */

@@ -101,6 +101,21 @@ type ClusterSummary struct {
 	// wiring for a "resyncing" badge is a follow-up, not part of this field.
 	InformerResyncing bool `json:"informer_resyncing,omitempty"`
 
+	// IncompleteKinds lists the resource kinds (by the same lowercase name
+	// used in the frontend's count map, e.g. "pods", "replicasets") whose
+	// count in THIS summary is not a confirmed, current value — either the
+	// informer cache for that kind hadn't finished its first sync yet, or
+	// its live-API fallback call failed/timed out. Overall Reachable can
+	// still be true while specific kinds are incomplete (the cluster is
+	// reachable, individual kinds just aren't ready yet) — this is the
+	// distinction HealthReason's human-readable note could not give
+	// machine-readable consumers: every frontend widget that reads a
+	// per-kind count (sidebar badges, health score, capacity card) must
+	// treat a kind listed here as "unknown right now," never as a
+	// confirmed zero, and should prefer its own last-known-good value for
+	// that kind instead of overwriting it with this response's zero.
+	IncompleteKinds []string `json:"incomplete_kinds,omitempty"`
+
 	// Reachable is true when the live cluster fetch succeeded. False when the
 	// apiserver is down, kubeconfig rotated, or the network is unreachable —
 	// counts may still be non-zero if they come from the last-known-good cache
