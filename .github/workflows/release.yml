@@ -5,6 +5,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing published tag to rebuild (e.g. v1.2.6) — checks out that ref, does not create or move a tag. Use this to re-run a release after fixing a workflow bug, without touching the tag itself.'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,7 +19,7 @@ permissions:
 
 # Never cancel a release mid-flight — let it complete
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -32,13 +38,21 @@ jobs:
     timeout-minutes: 2
     outputs:
       version: ${{ steps.version.outputs.version }}
+      ref_name: ${{ steps.version.outputs.ref_name }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Verify all version files match
         id: version
         run: |
           set -euo pipefail
-          TAG_VERSION=${GITHUB_REF#refs/tags/v}
+          # workflow_dispatch supplies the tag directly (re-running an
+          # existing release after a workflow fix, without moving the
+          # tag); a real tag push derives it from the ref as before.
+          REF_NAME="${{ inputs.tag || github.ref_name }}"
+          echo "ref_name=$REF_NAME" >> $GITHUB_OUTPUT
+          TAG_VERSION=${REF_NAME#v}
           echo "version=$TAG_VERSION" >> $GITHUB_OUTPUT
           # Strip prerelease suffix (-rc.1, -beta.2, -alpha) for comparison.
           # Source files track the final release version; RC/beta tags are
@@ -101,6 +115,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v5
         with:
           node-version: '20'
@@ -123,7 +139,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: frontend-dist-tauri-${{ github.ref_name }}
+          name: frontend-dist-tauri-${{ needs.version-check.outputs.ref_name }}
           path: kubilitics-frontend/dist/
           retention-days: 1
           compression-level: 1
@@ -136,6 +152,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -169,7 +187,7 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.name }})
     timeout-minutes: 45
-    needs: [frontend-dist]
+    needs: [frontend-dist, version-check]
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +201,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Clean stale build artifacts
         shell: bash
@@ -219,6 +239,11 @@ jobs:
           echo "Downloading $ASSET from $TAG..."
           URL="https://github.com/tauri-apps/tauri/releases/download/${TAG}/${ASSET}"
           curl -fsSL "$URL" -o /tmp/tauri-cli-archive
+          # $HOME/.cargo/bin isn't guaranteed to exist yet on every runner
+          # image — rustup only creates it as a side effect of certain
+          # install paths. A v1.2.6 release run hit exactly this: cp failed
+          # outright with "directory does not exist" on a macos-15 runner.
+          mkdir -p "$HOME/.cargo/bin"
           if [[ "$ASSET" == *.zip ]]; then
             unzip -o /tmp/tauri-cli-archive -d /tmp/tauri-cli
             cp /tmp/tauri-cli/cargo-tauri* "$HOME/.cargo/bin/"
@@ -242,7 +267,7 @@ jobs:
       # ── Frontend dist (pre-built) ──────────────────────────────────────
       - uses: actions/download-artifact@v8
         with:
-          name: frontend-dist-tauri-${{ github.ref_name }}
+          name: frontend-dist-tauri-${{ needs.version-check.outputs.ref_name }}
           path: kubilitics-frontend/dist/
       - name: Copy frontend dist into Tauri working dir
         shell: bash
@@ -267,7 +292,7 @@ jobs:
         shell: bash
         run: |
           go install github.com/tc-hib/go-winres@latest
-          bash scripts/embed-winres.sh "${{ github.ref_name }}"
+          bash scripts/embed-winres.sh "${{ needs.version-check.outputs.ref_name }}"
 
       # ── Build Go sidecar binaries IN PARALLEL ──────────────────────────
       - name: Build Go sidecars (parallel)
@@ -275,7 +300,7 @@ jobs:
         run: |
           BINS="kubilitics-desktop/src-tauri/binaries"
           mkdir -p "$BINS"
-          VERSION=${GITHUB_REF#refs/tags/v}
+          VERSION="${{ needs.version-check.outputs.version }}"
           BACKEND_LDFLAGS="-s -w -X github.com/kubilitics/kubilitics-backend/internal/version.Version=${VERSION}"
 
           # Brain lives in-monorepo at ./brain/ after Phase A.
@@ -474,8 +499,7 @@ jobs:
       - name: Create DMG from patched app
         if: matrix.os == 'macos-15'
         run: |
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"
+          VERSION="${{ needs.version-check.outputs.version }}"
           APP=$(find kubilitics-desktop/src-tauri/target/universal-apple-darwin/release/bundle -name "Kubilitics.app" -type d | head -1)
           DMG_DIR="kubilitics-desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg"
           mkdir -p "$DMG_DIR"
@@ -545,7 +569,8 @@ jobs:
           # like v1.0.0-rc.1 the bundler aborts. NSIS accepts any version, so skip MSI
           # for prereleases — they're for testing the updater path, not for distribution
           # via MSI managed-install channels.
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          REF_NAME="${{ needs.version-check.outputs.ref_name }}"
+          if [[ "$REF_NAME" == *-* ]]; then
             cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis
           else
             cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi
@@ -573,7 +598,7 @@ jobs:
         if: matrix.os == 'macos-15'
         uses: actions/upload-artifact@v7
         with:
-          name: kubilitics-desktop-${{ matrix.name }}-${{ github.ref_name }}
+          name: kubilitics-desktop-${{ matrix.name }}-${{ needs.version-check.outputs.ref_name }}
           path: |
             kubilitics-desktop/src-tauri/target/universal-apple-darwin/release/bundle/**/*.dmg
             kubilitics-desktop/src-tauri/target/universal-apple-darwin/release/bundle/**/*.app.tar.gz
@@ -584,7 +609,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7
         with:
-          name: kubilitics-desktop-${{ matrix.name }}-${{ github.ref_name }}
+          name: kubilitics-desktop-${{ matrix.name }}-${{ needs.version-check.outputs.ref_name }}
           path: |
             kubilitics-desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/**/*.AppImage
             kubilitics-desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/**/*.AppImage.tar.gz
@@ -597,7 +622,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v7
         with:
-          name: kubilitics-desktop-${{ matrix.name }}-${{ github.ref_name }}
+          name: kubilitics-desktop-${{ matrix.name }}-${{ needs.version-check.outputs.ref_name }}
           path: |
             kubilitics-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/*.msi
             kubilitics-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/*-setup.exe
@@ -608,7 +633,7 @@ jobs:
   # ── Create GitHub Release ──────────────────────────────────────────────
   release:
     name: Create GitHub Release
-    needs: [desktop, docker-backend]
+    needs: [desktop, docker-backend, version-check]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -630,7 +655,7 @@ jobs:
 
       - name: Generate auto-update manifest (latest.json)
         run: |
-          VERSION="${{ github.ref_name }}"
+          VERSION="${{ needs.version-check.outputs.ref_name }}"
           MACOS_SIG=$(cat release-assets/*.app.tar.gz.sig 2>/dev/null || echo "")
           LINUX_SIG=$(cat release-assets/*.AppImage.tar.gz.sig 2>/dev/null || echo "")
           WINDOWS_SIG=$(cat release-assets/*.nsis.zip.sig 2>/dev/null || echo "")
@@ -673,8 +698,13 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          # Must be explicit: on a workflow_dispatch re-run, GITHUB_REF is
+          # the dispatching branch (e.g. main), not the tag — this action
+          # otherwise auto-derives tag_name from GITHUB_REF and would
+          # create the release against the wrong ref entirely.
+          tag_name: ${{ needs.version-check.outputs.ref_name }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref, '-') }}
+          prerelease: ${{ contains(needs.version-check.outputs.ref_name, '-') }}
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
