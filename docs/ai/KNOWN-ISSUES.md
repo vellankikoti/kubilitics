@@ -1578,3 +1578,25 @@ at the next upstream release of the relevant tool.
   weren't using it. A true backend-side unification is the next, larger
   step if this class of bug recurs through a path these two fixes don't
   cover.
+
+- **Resource-list pages' shared empty state now reachability-aware too
+  (2026-12-06, same investigation as the two entries above).** The
+  reported screenshots included a Pods page showing "No Pods found" —
+  indistinguishable from "this cluster genuinely has zero pods" — while
+  the sidebar badge for the same cluster still showed a real cached pod
+  count. `TableEmptyState` (the ONE shared empty-state component every
+  resource-list page uses — Pods, Deployments, and ~10 others) already
+  handled "no cluster connected at all" but had no concept of "connected
+  to a cluster, but this specific one isn't reachable or is still
+  connecting." Fixed by having it additionally consume
+  `useClusterReachability` — the same canonical signal the sidebar and
+  health score were just wired onto — and render a distinct "Connecting
+  to cluster…" or "Cluster unreachable" state instead of the generic
+  empty-list message whenever reachability isn't confirmed. Fixing this
+  in the one shared component fixes every resource-list page at once
+  instead of requiring a per-page change.
+  Regression tests: new `TableEmptyState.test.tsx` (4 cases — connected/
+  reachable shows the real empty message; no cluster at all keeps the
+  existing message; connecting and unreachable each get their own
+  distinct message, never the generic "No Pods found"). Full frontend
+  suite (`tsc`, `vitest run` — 142 files/1122 tests, 1 skipped) clean.
