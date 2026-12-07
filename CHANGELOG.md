@@ -5,6 +5,54 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-06
+
+
+### Added
+
+- Surface real informer sync progress instead of a bare spinner by @vellankikoti ([994c01a](https://github.com/vellankikoti/kubilitics/commit/994c01a29ea780d4467ff4a25cb9d801e4675680))
+- Canonical articulation/betweenness/cascade/SPOF layer replaces drifted per-feature copies by @vellankikoti ([a685468](https://github.com/vellankikoti/kubilitics/commit/a685468e175e19cd233fd8cf83cd10e9fb5da467))
+
+
+### Documentation
+
+- Sync reference manifest with first winget-pkgs submission by @vellankikoti ([f016792](https://github.com/vellankikoti/kubilitics/commit/f016792970fbb07de9467edd864d3f05377fa033))
+- Align tagline with kubilitics.com and remove unverified competitor claims by @vellankikoti ([78178ba](https://github.com/vellankikoti/kubilitics/commit/78178baa8f200ad4600ada36f8e357a343446462))
+- Merge in the graph-canonicalization program's own detailed history by @vellankikoti ([4ab7f26](https://github.com/vellankikoti/kubilitics/commit/4ab7f26232b6157d4eaf19fd90ef98d5b0271342))
+- V1.2.6 real-artifact validation report by @vellankikoti ([2220637](https://github.com/vellankikoti/kubilitics/commit/22206370bfeac9cea65bd305b1560fbef56f9288))
+- V1.2.6 re-release addendum — dashboard-contradiction fix validation by @vellankikoti ([da47e29](https://github.com/vellankikoti/kubilitics/commit/da47e29922696871bc7a46891a79b46cd6b7bc9f))
+
+
+### Fixed
+
+- Resolve remaining fixable npm vulnerabilities by @vellankikoti ([170148b](https://github.com/vellankikoti/kubilitics/commit/170148b9d8e435ba8e0ad7eedd260fb2bafbe659))
+- Bump Go toolchain to 1.26 and x/net, x/crypto to closed CVEs by @vellankikoti ([71c8dc1](https://github.com/vellankikoti/kubilitics/commit/71c8dc14f46ded71b8040bcf5e3cc15c2ceb4114))
+- Force-patch postcss-selector-parser and uuid via overrides by @vellankikoti ([7e19ed7](https://github.com/vellankikoti/kubilitics/commit/7e19ed7441bd4a7f91e789879f726d1d1ddfbc81))
+- Show real app version instead of hardcoded v1.0.0 by @vellankikoti ([ed3ceab](https://github.com/vellankikoti/kubilitics/commit/ed3ceab3c394051f1858e318ac456e239b7da34a))
+- Friendly cluster names and kubeconfig-context removal by @vellankikoti ([cc31a1c](https://github.com/vellankikoti/kubilitics/commit/cc31a1c7c9478a365165ef8aec0c84770e5ce3cd))
+- Resolve cross-widget state contradiction and humanize cluster errors by @vellankikoti ([dcafef4](https://github.com/vellankikoti/kubilitics/commit/dcafef44162be849b24ff5b1e27a42bae8dea371))
+- Bound each live-fallback List call independently of the 20s request ceiling by @vellankikoti ([0017944](https://github.com/vellankikoti/kubilitics/commit/0017944ccdfc07c88a0bcb6224a9572886aed840))
+- Never block the dashboard on cluster network latency for cached kinds by @vellankikoti ([3ff6495](https://github.com/vellankikoti/kubilitics/commit/3ff649510c84a9453c7973c56add476dfc72237d))
+- Stabilize cluster browsing + connection reliability at 5k-10k pod scale by @vellankikoti ([ccfcbae](https://github.com/vellankikoti/kubilitics/commit/ccfcbae26270691eb8e14eec389c91b5bbc4f8a2))
+- Close the two deferred scale follow-ups + fix a real ConfigMap stats bug by @vellankikoti ([3f6a850](https://github.com/vellankikoti/kubilitics/commit/3f6a8500566a642dcadfc3210faba186c6d83a01))
+- Handle macOS dock-reopen so closing the window never requires a force-quit by @vellankikoti ([82e1988](https://github.com/vellankikoti/kubilitics/commit/82e19882f087a246960b71c9a5fb80e50ba508a6))
+- A cluster with no live client now resolves to Unreachable, not an infinite "Checking connection…" by @vellankikoti ([1660a7f](https://github.com/vellankikoti/kubilitics/commit/1660a7f2b4d191567a0b7eefbaa5a3a727cc1ee5))
+- Apply the same per-user cluster filter everywhere, close out graph-canonicalization stragglers by @vellankikoti ([7ca3864](https://github.com/vellankikoti/kubilitics/commit/7ca3864af397d03cfb3ba7930cb3b82312722d2d))
+- Force-patch cross-spawn to close a critical CVE blocking CI by @vellankikoti ([76b2b4b](https://github.com/vellankikoti/kubilitics/commit/76b2b4b1111ce53918e844e7ec03ec489eb8517e))
+- Unify the two HOME/XDG_CONFIG_HOME test serial-lock names by @vellankikoti ([1b193ed](https://github.com/vellankikoti/kubilitics/commit/1b193ed6498abf6f38c345c50fe4b5dde4636306))
+- Force-patch cross-spawn to close a critical CVE blocking CI by @vellankikoti ([2106d7b](https://github.com/vellankikoti/kubilitics/commit/2106d7b983eac1c07fd5a99239992ce8d734ca98))
+- Unify the two HOME/XDG_CONFIG_HOME test serial-lock names by @vellankikoti ([4abb0d1](https://github.com/vellankikoti/kubilitics/commit/4abb0d1d479ee07fb99cbaef6ad5b14f79c0b461))
+- Create $HOME/.cargo/bin before copying cargo-tauri + add workflow_dispatch by @vellankikoti ([7fefa25](https://github.com/vellankikoti/kubilitics/commit/7fefa25d20872ce7bd1ec9680bc61c3e7dd1dc96))
+- Stop showing contradictory/fabricated cluster state on real enterprise clusters by @vellankikoti ([7417093](https://github.com/vellankikoti/kubilitics/commit/7417093fdb1a3a2932b345b7ac4caaf05942ecc4))
+- Make sidebar + health score read the one canonical reachability signal by @vellankikoti ([f1ed289](https://github.com/vellankikoti/kubilitics/commit/f1ed289f0e340257fffa57956e5834e8404659fd))
+- Resource-list pages' shared empty state is now reachability-aware by @vellankikoti ([7b52033](https://github.com/vellankikoti/kubilitics/commit/7b5203391bd4365ef8616a9177850a466389751c))
+
+
+### Misc
+
+- Regenerate for v1.2.5 by @vellankikoti ([eb4eff4](https://github.com/vellankikoti/kubilitics/commit/eb4eff4bfe20411d2e01f9323820cc173772d3a9))
+- Bump version to 1.2.6 by @vellankikoti ([f890ec6](https://github.com/vellankikoti/kubilitics/commit/f890ec6b07ed14f0c03f5a826afc8468d706ea7a))
+
 ## [1.2.5] - 2026-10-14
 
 
