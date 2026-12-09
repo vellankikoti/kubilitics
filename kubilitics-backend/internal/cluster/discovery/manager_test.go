@@ -335,3 +335,21 @@ func TestManager_Events_RefreshesSnapshotBeforeForwarding(t *testing.T) {
 		t.Fatalf("Snapshot() was stale at the moment the event was forwarded: %+v", snap.Discovered)
 	}
 }
+
+func TestManagerDiscovered_ReturnsCopy(t *testing.T) {
+	src := &fakeSource{clusters: []DiscoveredCluster{
+		{Identity: identity.LogicalIdentity{Name: "a", ServerURL: "https://a"}, Source: "kubeconfig", KubeconfigPath: "/k", ContextName: "a"},
+	}}
+	m := NewManager([]DiscoverySource{src})
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := m.Discovered()
+	if len(got) != 1 || got[0].KubeconfigPath != "/k" || got[0].ContextName != "a" {
+		t.Fatalf("Discovered() = %+v", got)
+	}
+	got[0].KubeconfigPath = "mutated"
+	if m.Discovered()[0].KubeconfigPath != "/k" {
+		t.Fatal("Discovered() must return a copy, not the internal slice")
+	}
+}
