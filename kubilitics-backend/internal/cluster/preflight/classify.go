@@ -16,6 +16,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
+// ErrUnexpectedResponse marks a 200 that is not a Kubernetes API answer
+// (captive portal, corporate proxy login page, wrong port).
+var ErrUnexpectedResponse = errors.New("unexpected response")
+
 var (
 	execNameRe = regexp.MustCompile(`executable (\S+)`)
 	safeNameRe = regexp.MustCompile(`^[A-Za-z0-9._+/-]{1,64}$`)
@@ -35,14 +39,20 @@ func Classify(err error, hasCredentials bool) (State, string) {
 
 	// Credential plugin problems come first: they surface as wrapped errors
 	// whose text also mentions network/auth words.
-	if errors.Is(err, exec.ErrNotFound) {
+	if errors.Is(err, exec.ErrNotFound) ||
+		(strings.Contains(msg, "exec: executable") && strings.Contains(msg, "not found")) { // client-go's own wording
 		return StatePluginMissing, fmt.Sprintf("Credential plugin %q is not installed or not on PATH", execName(msg))
 	}
 	if strings.Contains(msg, "exec: executable") || strings.Contains(msg, "getting credentials") {
 		return StatePluginFailed, fmt.Sprintf("Credential plugin %q failed — your login may have expired", execName(msg))
 	}
 
+	if errors.Is(err, ErrUnexpectedResponse) {
+		return StateUnreachable, "Unexpected response from the server (not a Kubernetes API) — a proxy or login page may be in the way"
+	}
+
 	if errors.Is(err, os.ErrNotExist) || strings.Contains(msg, "context was not found") ||
+		(strings.Contains(msg, "context") && strings.Contains(msg, "does not exist")) ||
 		strings.Contains(msg, "no context exists") || strings.Contains(msg, "invalid configuration") {
 		return StateInvalidConfig, "kubeconfig is invalid or references a missing file or context"
 	}
