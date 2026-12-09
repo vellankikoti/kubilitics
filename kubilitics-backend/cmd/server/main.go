@@ -34,6 +34,7 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/api/rest"
 	"github.com/kubilitics/kubilitics-backend/internal/autopilot"
 	"github.com/kubilitics/kubilitics-backend/internal/cluster/discovery"
+	"github.com/kubilitics/kubilitics-backend/internal/cluster/preflight"
 	"github.com/kubilitics/kubilitics-backend/internal/api/websocket"
 	"github.com/kubilitics/kubilitics-backend/internal/addon/notifications"
 	"github.com/kubilitics/kubilitics-backend/internal/addon/helm"
@@ -808,6 +809,32 @@ func main() {
 	router.HandleFunc("/api/v1/presence", presenceHandler.GetSnapshot).Methods("GET")
 	router.HandleFunc("/api/v1/presence/events", presenceHandler.StreamEvents).Methods("GET")
 	router.HandleFunc("/api/v1/presence/kubeconfig-context", presenceHandler.RemoveKubeconfigContext).Methods("DELETE")
+
+	// Preflight verdicts (docs/superpowers/specs/2026-12-09-cluster-landing-preflight-design.md):
+	// every discovered kubeconfig context — registered or not — gets a
+	// truthful "can I use it right now, and if not why" verdict before the
+	// user clicks anything. Observe-only: never logs in, never stores or
+	// writes credentials.
+	preflightSvc := preflight.NewService(func() []preflight.Target {
+		discovered := discoveryMgr.Discovered()
+		targets := make([]preflight.Target, 0, len(discovered))
+		for _, d := range discovered {
+			if d.KubeconfigPath == "" || d.ContextName == "" {
+				continue // no on-disk context to probe; the UI falls back to presence reachability
+			}
+			targets = append(targets, preflight.Target{
+				Key:            d.Identity.Key(),
+				KubeconfigPath: d.KubeconfigPath,
+				Context:        d.ContextName,
+				Provider:       d.Provider,
+			})
+		}
+		return targets
+	}, preflight.Probe, preflight.Options{KubeconfigPaths: resolveKubeconfigPaths})
+	preflightSvc.Start(ctx)
+	preflightHandler := rest.NewPreflightHandler(preflightSvc)
+	router.HandleFunc("/api/v1/preflight", preflightHandler.GetPreflight).Methods("GET")
+	router.HandleFunc("/api/v1/preflight/recheck", preflightHandler.Recheck).Methods("POST")
 
 	// When AddCluster / RemoveCluster / reconnect happens on the REST
 	// handler, rebuild the presence snapshot so /api/v1/presence exposes

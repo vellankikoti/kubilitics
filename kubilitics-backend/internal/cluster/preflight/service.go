@@ -2,6 +2,8 @@ package preflight
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -27,6 +29,10 @@ type Options struct {
 	ReadyTTL       time.Duration // 30s
 	UnreachableTTL time.Duration // 10s
 	Now            func() time.Time
+	// KubeconfigPaths lists the kubeconfig files to watch. When one changes
+	// (the user ran `oc login`, `aws sso login`, ...), verdicts that cannot
+	// heal on a timer are re-probed. Optional.
+	KubeconfigPaths func() []string
 }
 
 // Service keeps the latest verdict per target. Snapshot never blocks on a
@@ -41,6 +47,7 @@ type Service struct {
 	results  map[string]Result
 	inflight map[string]bool
 	rerun    map[string]bool // Recheck arrived while a probe was running
+	fileSigs map[string]string
 }
 
 func NewService(targets func() []Target, probe ProbeFunc, opt Options) *Service {
@@ -64,6 +71,7 @@ func NewService(targets func() []Target, probe ProbeFunc, opt Options) *Service 
 		results:  map[string]Result{},
 		inflight: map[string]bool{},
 		rerun:    map[string]bool{},
+		fileSigs: map[string]string{},
 	}
 }
 
@@ -129,6 +137,7 @@ func (s *Service) Recheck(keys []string) {
 // Start runs Refresh now and every 5s until ctx is done.
 func (s *Service) Start(ctx context.Context) {
 	safego.Go("preflight-refresh-loop", func() {
+		s.checkKubeconfigFiles()
 		s.Refresh()
 		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
@@ -137,10 +146,49 @@ func (s *Service) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+				s.checkKubeconfigFiles()
 				s.Refresh()
 			}
 		}
 	})
+}
+
+// checkKubeconfigFiles notices a kubeconfig edit and re-probes every target
+// whose verdict cannot heal on its own (login/plugin/config problems) — the
+// one moment such a verdict can change. The old verdict stays visible until
+// the new probe replaces it, so the row does not flicker. The first sighting
+// of a file only records its signature.
+func (s *Service) checkKubeconfigFiles() {
+	if s.opt.KubeconfigPaths == nil {
+		return
+	}
+	changed := false
+	s.mu.Lock()
+	for _, p := range s.opt.KubeconfigPaths() {
+		sig := "missing"
+		if fi, err := os.Stat(p); err == nil {
+			sig = fmt.Sprintf("%d|%d", fi.ModTime().UnixNano(), fi.Size())
+		}
+		if prev, seen := s.fileSigs[p]; seen && prev != sig {
+			changed = true
+		}
+		s.fileSigs[p] = sig
+	}
+	s.mu.Unlock()
+	if !changed {
+		return
+	}
+	for _, t := range s.targets() {
+		s.mu.Lock()
+		r, ok := s.results[t.Key]
+		if s.inflight[t.Key] {
+			s.rerun[t.Key] = true
+		}
+		s.mu.Unlock()
+		if ok && !r.State.Heals() {
+			s.schedule(t)
+		}
+	}
 }
 
 func (s *Service) stale(key string) bool {

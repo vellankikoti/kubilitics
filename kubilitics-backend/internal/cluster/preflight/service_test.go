@@ -3,6 +3,7 @@ package preflight
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -267,4 +268,45 @@ func TestRecheckDuringInFlightProbeProbesAgain(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func TestKubeconfigChangeReprobesStuckVerdictsOnly(t *testing.T) {
+	dir := t.TempDir()
+	kc := dir + "/config"
+	if err := os.WriteFile(kc, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stuck, healthy int32
+	targets := []Target{{Key: "stuck|https://s", KubeconfigPath: kc, Context: "s"}, {Key: "ok|https://o", KubeconfigPath: kc, Context: "o"}}
+	s := NewService(func() []Target { return targets }, func(_ context.Context, in ProbeInput) Result {
+		if in.Context == "s" {
+			atomic.AddInt32(&stuck, 1)
+			return Result{State: StateLoginRequired}
+		}
+		atomic.AddInt32(&healthy, 1)
+		return Result{State: StateReady}
+	}, Options{KubeconfigPaths: func() []string { return []string{kc} }})
+	s.Refresh()
+	waitFor(t, "first probes", noneChecking(s))
+
+	s.checkKubeconfigFiles() // first sighting only records the signature
+	time.Sleep(30 * time.Millisecond)
+	if atomic.LoadInt32(&stuck) != 1 {
+		t.Fatalf("unchanged file must not re-probe: stuck probes = %d", stuck)
+	}
+
+	// `oc login` rewrites the file.
+	if err := os.WriteFile(kc, []byte("v2-new-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	_ = os.Chtimes(kc, future, future)
+	s.checkKubeconfigFiles()
+	waitFor(t, "stuck cluster re-probed", func() bool { return atomic.LoadInt32(&stuck) == 2 })
+	if got := atomic.LoadInt32(&healthy); got != 1 {
+		t.Fatalf("healthy cluster re-probed on file change: %d probes, want 1", got)
+	}
+	if r := s.Snapshot()["stuck|https://s"]; r.State != StateLoginRequired {
+		t.Fatalf("old verdict must stay visible until replaced, got %q", r.State)
+	}
 }
