@@ -90,6 +90,32 @@ export function getFriendlyClusterName(rawName: string): { display: string; full
       return { display: `${name} · ${id}`, full };
     }
   }
+
+  // IBM Cloud endpoint contexts, in every separator style seen in the wild:
+  //   --<host>--IAM#user · default--<host>--IAM#user · /<host>/IAM#user
+  if (/containers-cloud-ibm-com/i.test(full)) {
+    const segs = full.split(/--|\//).filter(Boolean);
+    const hostIdx = segs.findIndex((p) => /containers-cloud-ibm-com/i.test(p));
+    const user = hostIdx >= 0 ? segs.slice(hostIdx + 1).join(' · ') : '';
+    if (user) return { display: `IBM Cloud · ${user}`, full };
+  }
+
+  // OpenShift-on-IBM style: <cluster-name>--<opaque-cluster-id>--<user>
+  if (parts.length === 3) {
+    const [name, id, user] = parts;
+    if (name && user && !name.includes('.') && /^[a-z0-9]{10,}$/i.test(id)) {
+      return { display: `${name} · ${user}`, full };
+    }
+  }
+
+  // <api-host>/<cluster-label>[/…]: the label is what a human wants, the host is noise.
+  if (full.includes('/')) {
+    const [first, ...rest] = full.split('/');
+    const label = rest.filter(Boolean).join(' · ');
+    if (first.includes('.') && /^[a-z0-9.-]+(:\d+)?$/i.test(first) && label) {
+      return { display: label, full };
+    }
+  }
   return { display: full, full };
 }
 
