@@ -24,12 +24,23 @@ vi.mock('@/services/api/clusters', async (orig) => {
   };
 });
 vi.mock('@/lib/tauri', () => ({ isTauri: () => isTauriState.value }));
+// The page polls /api/v1/preflight; keep tests off the network. Individual
+// tests that care about verdicts set the store directly.
+vi.mock('@/services/api/preflight', () => ({
+  fetchPreflight: vi.fn().mockResolvedValue({ results: {}, in_flight: 0 }),
+  recheckPreflight: vi.fn().mockResolvedValue(undefined),
+}));
 
 import { ClusterPickerPage } from './ClusterPickerPage';
 import {
   useClusterPresenceStore,
   __resetForTest,
 } from '@/stores/clusterPresenceStore';
+
+/** Unreachable clusters live in a collapsed group by design — open it. */
+function openUnreachable() {
+  fireEvent.click(screen.getByRole('button', { name: /^unreachable \(\d+\)/i }));
+}
 
 function renderPicker() {
   return render(
@@ -106,7 +117,7 @@ describe('ClusterPickerPage', () => {
       isReady: true,
     });
     renderPicker();
-    fireEvent.click(screen.getByRole('button', { name: /prod/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^connect prod/i }));
     expect(useClusterPresenceStore.getState().activeLogicalIdentity?.name).toBe(
       'prod',
     );
@@ -180,7 +191,7 @@ describe('ClusterPickerPage', () => {
     // getByLabelText does not match at all (it was silently failing this
     // assertion's intent some of the time, which is why this test was
     // flaky — see docs/ai/KNOWN-ISSUES.md).
-    expect(screen.getByTitle(/reachable/i)).toBeInTheDocument();
+    expect(screen.getByTitle(/^ready/i)).toBeInTheDocument();
   });
 
   it('shows a checking state, not unreachable, when reachable=false with no check yet', () => {
@@ -261,6 +272,7 @@ describe('ClusterPickerPage', () => {
       isReady: true,
     });
     renderPicker();
+    openUnreachable();
     expect(screen.getByTitle(/^unreachable/i)).toBeInTheDocument();
   });
 
@@ -365,8 +377,11 @@ describe('ClusterPickerPage', () => {
       isReady: true,
     });
     renderPicker();
-    // Visible DOM text content, not just an element's title attribute.
-    expect(screen.getByText(/unreachable/i)).toBeInTheDocument();
+    // Visible DOM text content, not just an element's title attribute: the
+    // summary line says it without any click, and the row pill says it too.
+    expect(screen.getByTestId('cluster-summary')).toHaveTextContent('1 unreachable');
+    openUnreachable();
+    expect(screen.getByText('Unreachable')).toBeInTheDocument();
   });
 
   it('ranks reachable above checking above unreachable among non-connected clusters', () => {
@@ -397,6 +412,7 @@ describe('ClusterPickerPage', () => {
       isReady: true,
     });
     renderPicker();
+    openUnreachable();
     const cards = screen.getAllByTestId('cluster-picker-card');
     expect(cards[0]).toHaveTextContent('up');
     expect(cards[1]).toHaveTextContent('fresh');
@@ -426,7 +442,12 @@ describe('ClusterPickerPage', () => {
     });
     renderPicker();
 
+    // A failed cluster is never connected by a stray click on its row; the
+    // user retries deliberately with the visible "Try anyway" button.
+    openUnreachable();
     fireEvent.click(screen.getByTestId('cluster-picker-card'));
+    expect(addCluster).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /try down anyway/i }));
 
     await vi.waitFor(() => expect(addCluster).toHaveBeenCalled());
   });

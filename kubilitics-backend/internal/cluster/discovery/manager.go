@@ -102,6 +102,18 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	return nil
 }
 
+// Discovered returns a copy of every deduplicated discovered cluster,
+// including the on-disk KubeconfigPath and ContextName that Snapshot()'s
+// public shape omits for unregistered entries. The preflight service needs
+// those to probe contexts the user has not registered yet.
+func (m *Manager) Discovered() []DiscoveredCluster {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]DiscoveredCluster, len(m.discovered))
+	copy(out, m.discovered)
+	return out
+}
+
 // Snapshot returns a copy-safe view. Entries that came from a source
 // that carries a SessionID (today: ManualSource — the cluster is already
 // in the backend DB with an assigned UUID) are promoted into

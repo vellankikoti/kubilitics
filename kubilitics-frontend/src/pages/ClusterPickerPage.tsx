@@ -3,7 +3,7 @@
 // Left pane (50%):  detected / connected clusters — click to connect.
 // Right pane (50%): add a new cluster via file upload or YAML paste.
 // Bottom action bar: [Cancel] [Add Cluster] — spans both panes.
-import { useCallback, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Search,
@@ -49,6 +49,10 @@ import { addCluster, addClusterWithUpload, removeKubeconfigContext } from '@/ser
 import { parseKubeconfigContexts, bytesToBase64, getFriendlyClusterName } from '@/lib/kubeconfigUtils';
 import { toast } from 'sonner';
 import { getProviderLogo, getProviderLabel } from '@/topology/icons/providerLogoMap';
+import { ClusterTable, type ClusterRow, type RowVerdict } from '@/components/clusters/ClusterTable';
+import { usePreflightStore } from '@/stores/preflightStore';
+import { useClusterPrefsStore } from '@/stores/clusterPrefsStore';
+import type { PreflightResult } from '@/services/api/preflight';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -226,6 +230,29 @@ function sourceBadgeLabel(s: DiscoveredCluster['source']): string {
   return s;
 }
 
+/**
+ * The verdict shown for a cluster: the backend preflight result when there is
+ * one; otherwise a fallback derived from presence reachability (clusters the
+ * preflight cannot probe — e.g. registered from an uploaded kubeconfig).
+ * `settled` is false until the first preflight response (or failure) arrives,
+ * so a cold start shows "Checking…" instead of a wall of "Not checked".
+ */
+function verdictForCluster(
+  c: MergedCluster,
+  results: Record<string, PreflightResult>,
+  settled: boolean,
+): RowVerdict {
+  const pre = results[logicalIdentityKey(c.identity)];
+  if (pre) return pre;
+  const checked_at = c.lastCheckedAt ?? '';
+  if (c.isConnected || c.reachability === 'reachable') return { state: 'ready', checked_at };
+  if (c.reachability === 'unreachable') {
+    return { state: 'unreachable', reason: 'The last connection check failed', checked_at };
+  }
+  if (c.reachability === 'checking') return { state: 'checking', checked_at };
+  return { state: settled ? 'unchecked' : 'checking', checked_at };
+}
+
 // ─── Page ────────────────────────────────────────────────────────────────────
 
 export function ClusterPickerPage() {
@@ -240,6 +267,19 @@ export function ClusterPickerPage() {
   const backendUrl   = useBackendConfigStore((s) => getEffectiveBackendBaseUrl(s.backendBaseUrl));
   const activeCluster = useActiveCluster();
   const hasActive    = activeCluster !== null;
+
+  // Preflight verdicts + local list preferences
+  const preResults     = usePreflightStore((s) => s.results);
+  const preInFlight    = usePreflightStore((s) => s.inFlight);
+  const preLoadedOnce  = usePreflightStore((s) => s.loadedOnce);
+  const preLastError   = usePreflightStore((s) => s.lastError);
+  const loadPreflight  = usePreflightStore((s) => s.load);
+  const recheckPreflight = usePreflightStore((s) => s.recheck);
+  const favorites      = useClusterPrefsStore((s) => s.favorites);
+  const hiddenKeys     = useClusterPrefsStore((s) => s.hidden);
+  const toggleFavorite = useClusterPrefsStore((s) => s.toggleFavorite);
+  const hideCluster    = useClusterPrefsStore((s) => s.hide);
+  const unhideCluster  = useClusterPrefsStore((s) => s.unhide);
 
   // ── Cluster list ──────────────────────────────────────────────────────────
   const [query, setQuery] = useState('');
@@ -258,6 +298,56 @@ export function ClusterPickerPage() {
       c.identity.name.toLowerCase().includes(q) || c.identity.serverUrl.toLowerCase().includes(q)
     );
   }, [clusters, query]);
+
+  // Poll verdicts: fast while anything is still being checked, every 10s while
+  // something is unreachable (a VPN may come up), otherwise a slow 30s refresh;
+  // always on window focus. Failures keep the previous verdicts (store rule).
+  useEffect(() => {
+    if (!backendUrl) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      await loadPreflight(backendUrl);
+      if (stopped) return;
+      const st = usePreflightStore.getState();
+      const anyUnreachable = Object.values(st.results).some((r) => r.state === 'unreachable');
+      const delay = st.inFlight > 0 || !st.loadedOnce ? 2_000 : anyUnreachable ? 10_000 : 30_000;
+      timer = setTimeout(() => { void tick(); }, delay);
+    };
+    void tick();
+    const onFocus = () => { void loadPreflight(backendUrl); };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [backendUrl, loadPreflight]);
+
+  const rows = useMemo<ClusterRow[]>(() => {
+    const settled = preLoadedOnce || preLastError !== null;
+    return filtered.map((c) => {
+      const key = logicalIdentityKey(c.identity);
+      const friendly = getFriendlyClusterName(c.identity.name);
+      return {
+        key,
+        displayName: friendly.display,
+        fullName: friendly.full,
+        serverUrl: c.identity.serverUrl,
+        provider: c.provider,
+        providerLabel: getProviderLabel(c.provider) || undefined,
+        logo: getProviderLogo(c.provider) || undefined,
+        source: sourceBadgeLabel(c.source),
+        isConnected: c.isConnected,
+        isFavorite: favorites.includes(key),
+        isHidden: hiddenKeys.includes(key),
+        // Removing permanently edits the user's real kubeconfig, so it is
+        // desktop-only, kubeconfig-sourced only, never the connected cluster.
+        canRemove: isTauri() && c.source === 'kubeconfig' && !c.isConnected && !!c.kubeconfigPath,
+        verdict: verdictForCluster(c, preResults, settled),
+      };
+    });
+  }, [filtered, preResults, preLoadedOnce, preLastError, favorites, hiddenKeys]);
 
   const refreshSnapshot = useCallback(async () => {
     try {
@@ -447,7 +537,7 @@ export function ClusterPickerPage() {
       </header>
 
       {/* ── Two panes ─────────────────────────────────────────────── */}
-      <div className="flex-1 grid grid-cols-1 md:grid-cols-2 overflow-hidden">
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] overflow-hidden">
 
         {/* ── Left pane — cluster list ─────────────────────────────── */}
         <div className="flex flex-col overflow-hidden border-b md:border-b-0 md:border-r border-border/40">
@@ -480,7 +570,7 @@ export function ClusterPickerPage() {
           </div>
 
           {/* Cluster list */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-2" role="list" aria-label="Available clusters">
+          <div className="flex-1 overflow-y-auto p-4">
             {clusters.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-4 py-16 text-center" data-testid="cluster-picker-empty">
                 <div className="h-14 w-14 rounded-2xl bg-muted/60 flex items-center justify-center">
@@ -497,116 +587,23 @@ export function ClusterPickerPage() {
             ) : filtered.length === 0 ? (
               <p className="text-center text-sm text-muted-foreground py-12">No clusters match your search.</p>
             ) : (
-              filtered.map((c) => {
-                const key = logicalIdentityKey(c.identity);
-                const logo = getProviderLogo(c.provider);
-                const label = getProviderLabel(c.provider);
-                const isPending = pendingKey === key;
-                const friendlyName = getFriendlyClusterName(c.identity.name);
-                // Removing permanently edits the user's real kubeconfig file
-                // (RemoveContext in the backend), so it's desktop-only, only
-                // for kubeconfig-sourced entries, and never for the cluster
-                // currently connected — see handleRemoveConfirmed above.
-                const canRemove = isTauri() && c.source === 'kubeconfig' && !c.isConnected && !!c.kubeconfigPath;
-                return (
-                  <motion.div
-                    key={key}
-                    role="button"
-                    tabIndex={pendingKey !== null ? -1 : 0}
-                    onClick={() => { if (pendingKey === null) void handlePick(c); }}
-                    onKeyDown={(e) => {
-                      if (pendingKey !== null) return;
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        void handlePick(c);
-                      }
-                    }}
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.18 }}
-                    className={cn(
-                      'w-full text-left flex items-center gap-4 px-4 py-3.5 rounded-xl border cursor-pointer',
-                      'transition-all duration-150',
-                      isPending
-                        ? 'border-primary/40 bg-primary/5'
-                        : 'border-border/50 bg-card hover:border-primary/30 hover:bg-muted/30 hover:shadow-[var(--shadow-1)]',
-                      pendingKey !== null && !isPending && 'opacity-50 cursor-not-allowed',
-                    )}
-                    aria-label={`Open cluster ${friendlyName.display}`}
-                    data-testid="cluster-picker-card"
-                  >
-                    {/* Provider logo */}
-                    <div className="relative shrink-0">
-                      <div className="h-10 w-10 rounded-xl bg-muted/50 border border-border/40 flex items-center justify-center overflow-hidden">
-                        {logo
-                          ? <img src={logo} alt={label} className="h-6 w-6 object-contain" />
-                          : <span className="text-sm font-bold text-muted-foreground">{friendlyName.display.slice(0, 1).toUpperCase()}</span>
-                        }
-                      </div>
-                      <span
-                        className={cn(
-                          'absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-background',
-                          reachabilityDotClass(c.reachability),
-                          isReachabilityStale(c.lastCheckedAt) && 'ring-2 ring-amber-400 dark:ring-amber-500 ring-offset-1 ring-offset-background',
-                        )}
-                        title={reachabilityTitle(c.reachability, c.lastCheckedAt)}
-                      />
-                    </div>
-
-                    {/* Info */}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="text-sm font-semibold text-foreground truncate"
-                          title={friendlyName.full}
-                        >
-                          {friendlyName.display}
-                        </span>
-                        {c.isConnected && (
-                          <Badge variant="secondary" className="bg-primary/10 text-primary border-primary/20 text-[10px] px-1.5 shrink-0">
-                            Active
-                          </Badge>
-                        )}
-                      </div>
-                      <div
-                        className="text-xs font-mono text-muted-foreground truncate mt-0.5"
-                        title={c.identity.serverUrl}
-                      >
-                        {c.identity.serverUrl}
-                      </div>
-                      {/* Always-visible status text — the colored dot above
-                          previously only explained itself on hover, which is
-                          exactly the "even if cluster not connected it says
-                          healthy" confusion the user reported (it wasn't
-                          mislabeled, it just wasn't readable without hovering). */}
-                      {!c.isConnected && (
-                        <div className="text-[11px] text-muted-foreground mt-0.5">
-                          {reachabilityTitle(c.reachability, c.lastCheckedAt)}
-                        </div>
-                      )}
-                      {label && <div className="text-[11px] text-muted-foreground/70 mt-0.5">{label}</div>}
-                    </div>
-
-                    {/* Right side */}
-                    <div className="shrink-0 flex items-center gap-1.5">
-                      <Badge variant="outline" className="font-normal text-[10px] px-1.5">{sourceBadgeLabel(c.source)}</Badge>
-                      {isPending && <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />}
-                      {canRemove && (
-                        <button
-                          type="button"
-                          onClick={(e) => { e.stopPropagation(); setClusterToRemove(c); }}
-                          disabled={pendingKey !== null}
-                          className="shrink-0 p-1 rounded-md text-muted-foreground/60 hover:text-destructive hover:bg-destructive/10 transition-colors disabled:pointer-events-none disabled:opacity-40"
-                          aria-label={`Remove ${friendlyName.display} from kubeconfig`}
-                          title="Remove from kubeconfig — this is a dead or duplicate context, not this device's active cluster"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </motion.div>
-                );
-              })
+              <ClusterTable
+                rows={rows}
+                pendingKey={pendingKey}
+                isChecking={preInFlight > 0}
+                onConnect={(row) => {
+                  const c = clusters.find((x) => logicalIdentityKey(x.identity) === row.key);
+                  if (c) void handlePick(c);
+                }}
+                onToggleFavorite={toggleFavorite}
+                onHide={hideCluster}
+                onUnhide={unhideCluster}
+                onRemove={(row) => {
+                  const c = clusters.find((x) => logicalIdentityKey(x.identity) === row.key);
+                  if (c) setClusterToRemove(c);
+                }}
+                onRecheckAll={() => { void recheckPreflight(backendUrl); }}
+              />
             )}
           </div>
         </div>

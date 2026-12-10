@@ -36,3 +36,31 @@ describe('getFriendlyClusterName', () => {
     expect(full).toBe(raw);
   });
 });
+
+describe('getFriendlyClusterName — real-world OpenShift / IBM Cloud context shapes', () => {
+  it('name--opaqueId--user shape surfaces the cluster name and user', () => {
+    expect(getFriendlyClusterName('staging-us-south-ocp--cukt7q6d05nsiqkh5qn0--admin').display).toBe('staging-us-south-ocp · admin');
+    expect(getFriendlyClusterName('dev-jp-osa-oc--ct41f4ao0h6k8f1sgung--admin').display).toBe('dev-jp-osa-oc · admin');
+  });
+
+  it('IBM Cloud endpoint contexts collapse to "IBM Cloud · user" in every separator style', () => {
+    const user = 'IAM#someone@example.com';
+    const host = 'c107-e-us-south-containers-cloud-ibm-com:32337';
+    for (const raw of [`--${host}--${user}`, `default--${host}--${user}`, `/${host}/${user}`]) {
+      expect(getFriendlyClusterName(raw).display).toBe(`IBM Cloud · ${user}`);
+    }
+  });
+
+  it('host/cluster-label contexts show the label, not the hostname', () => {
+    const raw = 'ac668e0d-64fd-4369-a913-4000d2057b67-1.us-south.pag.appdomain.cloud/staging-us-south-ocp';
+    expect(getFriendlyClusterName(raw).display).toBe('staging-us-south-ocp');
+  });
+
+  it('plain local names pass through untouched, and full is always the raw input', () => {
+    for (const raw of ['kind-test', 'rancher-desktop', 'docker-desktop', 'prod-au-syd-ocp']) {
+      expect(getFriendlyClusterName(raw)).toEqual({ display: raw, full: raw });
+    }
+    const raw = 'staging-us-south-ocp--cukt7q6d05nsiqkh5qn0--admin';
+    expect(getFriendlyClusterName(raw).full).toBe(raw);
+  });
+});
