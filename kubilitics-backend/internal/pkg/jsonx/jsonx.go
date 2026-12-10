@@ -42,8 +42,8 @@ func Normalize(v interface{}) interface{} {
 const maxDepth = 64
 
 func skipType(t reflect.Type) bool {
-	if t.Implements(marshalerType) || reflect.PtrTo(t).Implements(marshalerType) ||
-		t.Implements(textMarshalerType) || reflect.PtrTo(t).Implements(textMarshalerType) {
+	if t.Implements(marshalerType) || reflect.PointerTo(t).Implements(marshalerType) ||
+		t.Implements(textMarshalerType) || reflect.PointerTo(t).Implements(textMarshalerType) {
 		return true // type controls its own encoding (time.Time, custom types)
 	}
 	// Kubernetes API types already use omitempty for collections and are
@@ -69,7 +69,7 @@ func norm(v reflect.Value, depth int) (reflect.Value, bool) {
 		out.Set(inner)
 		return out, true
 
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if v.IsNil() || skipType(t.Elem()) {
 			return v, false
 		}

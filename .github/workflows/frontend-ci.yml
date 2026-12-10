@@ -92,6 +92,10 @@ jobs:
 
       - name: Build (with Rollup warning check)
         working-directory: kubilitics-frontend
+        env:
+          # The bundle needs ~2.5-2.8GB of heap; Node's ~2GB default makes this
+          # step OOM intermittently (reproduced on main with a 2GB cap).
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           npm run build 2>&1 | tee build-output.txt
           BUILD_EXIT=${PIPESTATUS[0]}

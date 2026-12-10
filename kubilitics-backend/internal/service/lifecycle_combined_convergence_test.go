@@ -85,7 +85,15 @@ func TestCombinedLifecycle_N26_RegisterActivateSweepRemove_ConvergesDeterministi
 		lifecycle.Remove(id)
 		engineMgr.OnClusterDisconnected(id)
 	}
+	// The process-wide goroutine count includes ~6000 goroutines belonging to
+	// other tests in this package that are still winding down, so a single
+	// sample is noisy (CI saw delta=272 while main and local runs read 0).
+	// Wait for the count to settle instead of sampling once; a real leak never
+	// settles and still fails after the deadline.
 	afterRemove := countGoroutinesStable(t)
+	for deadline := time.Now().Add(10 * time.Second); afterRemove > before+5 && time.Now().Before(deadline); {
+		afterRemove = countGoroutinesStable(t)
+	}
 	if afterRemove > before+5 { // small slack for test-runtime scheduling noise
 		t.Fatalf("goroutines did not return to baseline after removing all %d clusters: before=%d afterRemove=%d (delta=%d)", n, before, afterRemove, afterRemove-before)
 	}
