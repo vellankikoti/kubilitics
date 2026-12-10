@@ -18,8 +18,6 @@
     "build": "vite build",
     "build:tauri": "TAURI_BUILD=true vite build --mode production",
     "build:dev": "vite build --mode development",
-    "typecheck": "tsc -p tsconfig.app.json --noEmit",
-    "typecheck:ratchet": "bash scripts/tsc-ratchet.sh",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint . && npm run lint:frontend-discipline",

@@ -44,7 +44,7 @@ jobs:
       # lowers .tsc-baseline, never raises it.
       - name: Typecheck (ratchet)
         working-directory: kubilitics-frontend
-        run: npm run typecheck:ratchet
+        run: bash scripts/tsc-ratchet.sh
 
       - name: Run tests
         # TEST-2: explicit bash enables pipefail, so a failing vitest run is
