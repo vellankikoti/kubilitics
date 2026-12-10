@@ -25,6 +25,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 import type { StatusPillVariant } from '@/components/list';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { toast } from '@/components/ui/sonner';
@@ -118,7 +119,7 @@ type ListView = 'flat' | 'byNamespace';
 
 export default function VolumeSnapshots() {
  const navigate = useNavigate();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
  const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; item: VolumeSnapshot | null; bulk?: boolean }>({ open: false, item: null });
  const [showCreateWizard, setShowCreateWizard] = useState(false);

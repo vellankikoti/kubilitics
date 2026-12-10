@@ -46,16 +46,42 @@ describe('parseK8sQuantityToBytes', () => {
     expect(parseK8sQuantityToBytes('Mi256')).toBeNull();
   });
 
-  // METRICS-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md) Test Coverage Gap
-  // (Phase 9, docs/PRODUCTION-HARDENING-ROADMAP.md): scientific-notation
-  // quantity strings were never fed through this parser in a test. The
-  // MEMORY_PATTERN regex has no exponent group, so this input fails to
-  // match and correctly falls through to null (unknown) — never silently
-  // misparsed as a small number (e.g. treating "1e9" as "1").
-  it('returns null for scientific-notation input (not silently misparsed)', () => {
-    expect(parseK8sQuantityToBytes('1.5e9')).toBeNull();
-    expect(parseK8sQuantityToBytes('1E9')).toBeNull();
-    expect(parseK8sQuantityToBytes('2e3Mi')).toBeNull();
+  // Kubernetes allows exponent and fractional-SI quantities; the apimachinery
+  // docs list "128974848, 129e6, 129M, 123Mi" as members of one family. This
+  // parser previously returned null for the first two forms, which callers
+  // coerced to 0 — silently under-counting cluster memory.
+  it('parses exponent quantities per the Kubernetes grammar', () => {
+    expect(parseK8sQuantityToBytes('129e6')).toBe(129_000_000);
+    expect(parseK8sQuantityToBytes('1.5e9')).toBe(1_500_000_000);
+    expect(parseK8sQuantityToBytes('1E9')).toBe(1_000_000_000);
+    expect(parseK8sQuantityToBytes('2E3')).toBe(2000);
+  });
+
+  it('distinguishes the exa suffix from an exponent', () => {
+    expect(parseK8sQuantityToBytes('1E')).toBe(1e18);
+    expect(parseK8sQuantityToBytes('1E3')).toBe(1000);
+  });
+
+  it('parses lowercase decimal kilo and fractional (milli/micro/nano) suffixes', () => {
+    expect(parseK8sQuantityToBytes('64k')).toBe(64_000);
+    expect(parseK8sQuantityToBytes('128974848000m')).toBeCloseTo(128_974_848, 3);
+  });
+
+  it('accepts a leading plus sign and a bare leading/trailing dot', () => {
+    expect(parseK8sQuantityToBytes('+5Gi')).toBe(5 * 1024 ** 3);
+    expect(parseK8sQuantityToBytes('.5Gi')).toBe(0.5 * 1024 ** 3);
+  });
+
+  it('the docs\' equivalent forms all agree on the order of magnitude', () => {
+    const forms = ['128974848', '129e6', '129M', '123Mi'].map((q) => parseK8sQuantityToBytes(q)!);
+    for (const f of forms) expect(f).toBeGreaterThan(1.2e8);
+    for (const f of forms) expect(f).toBeLessThan(1.3e8);
+  });
+
+  it('rejects garbage that merely resembles an exponent', () => {
+    expect(parseK8sQuantityToBytes('e9')).toBeNull();
+    expect(parseK8sQuantityToBytes('1e')).toBeNull();
+    expect(parseK8sQuantityToBytes('1e9Mi')).toBeNull();
   });
 
   it('returns null for negative values (memory cannot be negative)', () => {
@@ -103,13 +129,9 @@ describe('parseK8sCpuToMillicores', () => {
     expect(parseK8sCpuToMillicores('500x')).toBeNull();
   });
 
-  // METRICS-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md) Test Coverage Gap
-  // (Phase 9): same reasoning as parseK8sQuantityToBytes above — the
-  // numeric-part regex has no exponent group, so scientific notation
-  // correctly falls through to null rather than being misparsed.
-  it('returns null for scientific-notation input (not silently misparsed)', () => {
-    expect(parseK8sCpuToMillicores('1.5e3')).toBeNull();
-    expect(parseK8sCpuToMillicores('2E3m')).toBeNull();
+  it('parses exponent CPU quantities per the Kubernetes grammar', () => {
+    expect(parseK8sCpuToMillicores('1.5e3')).toBe(1_500_000);
+    expect(parseK8sCpuToMillicores('2e-1')).toBeCloseTo(200, 6);
   });
 
   it('returns null for negative values', () => {

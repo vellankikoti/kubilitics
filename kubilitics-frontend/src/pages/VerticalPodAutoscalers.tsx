@@ -54,6 +54,7 @@ import {
 } from '@/components/list';
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getDetailPath } from '@/utils/resourceKindMapper';
 import { useMultiSelect } from '@/hooks/useMultiSelect';
@@ -141,7 +142,7 @@ export default function VerticalPodAutoscalers() {
  const selectedItems = multiSelect.selectedIds;
  const patchResource = usePatchK8sResource('verticalpodautoscalers');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
  const [listView, setListView] = useState<'flat' | 'byNamespace'>('flat');
  const [showTableFilters, setShowTableFilters] = useState(false);

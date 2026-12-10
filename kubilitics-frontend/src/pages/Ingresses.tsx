@@ -58,6 +58,8 @@ import { IngressIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { toast } from '@/components/ui/sonner';
 import { openExternal } from '@/lib/tauri';
 import { useMultiSelect } from '@/hooks/useMultiSelect';
@@ -136,7 +138,7 @@ export default function Ingresses() {
  const navigate = useNavigate();
  const [searchParams] = useSearchParams();
  const filterByClass = searchParams.get('class') ?? '';
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -162,6 +164,15 @@ export default function Ingresses() {
 
  const { isConnected } = useConnectionStatus();
 
+ // Full-set mode: once the whole list (up to FULL_LIST_LIMIT) has loaded, filter, sort,
+ // count and page client-side so counters, column filters, sorting and search are all
+ // correct across the CLUSTER — not just the 10 rows on screen. Server pagination remains
+ // the first-paint path and the fallback for lists too large to load whole.
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<K8sIngress>('ingresses', undefined, {
+   limit: FULL_LIST_LIMIT,
+   staleTime: 30_000,
+ });
+ const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -175,27 +186,27 @@ export default function Ingresses() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sIngress>('ingresses', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ // Counters are shimmering (not wrong) until the full set is in.
+ const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
- // Fallback: direct K8s / non-backend mode
- const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<K8sIngress>('ingresses', undefined, {
-   limit: 500,
-   enabled: !isBackendAvailable,
- });
 
- const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
- const isError = isBackendAvailable ? serverIsError : fallbackIsError;
- const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
- const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
- const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const isLoading = serverMode ? serverIsLoading : fallbackIsLoading;
+ const isError = serverMode ? serverIsError : fallbackIsError;
+ const isFetching = serverMode ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = serverMode ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = serverMode ? serverRefetch : fallbackRefetch;
  const rawItems: K8sIngress[] = useMemo(() => {
-   if (isBackendAvailable) return isConnected ? serverItems : [];
+   if (serverMode) return isConnected ? serverItems : [];
    return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
- }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
+ }, [serverMode, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('ingresses');
  const patchIngressResource = usePatchK8sResource('ingresses');
 
@@ -225,20 +236,14 @@ export default function Ingresses() {
  };
  }), [rawItems]);
 
- const stats = useMemo(() => ({
- total: isBackendAvailable ? serverTotal : ingresses.length,
- healthy: ingresses.filter(i => i.status === 'Healthy').length,
- degraded: ingresses.filter(i => i.status === 'Degraded' || i.status === 'Error').length,
- tlsEnabled: ingresses.filter(i => i.tls).length,
- tlsExpiring: 0,
- }), [ingresses, isBackendAvailable, serverTotal]);
+
 
  const namespaces = useMemo(() => {
  return Array.from(new Set(ingresses.map(i => i.namespace))).sort();
  }, [ingresses]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter; ingress class
  // filtering still needs to happen client-side (no server fieldSelector for it).
  return ingresses.filter(ing => !filterByClass || ing.class === filterByClass);
@@ -251,7 +256,15 @@ export default function Ingresses() {
  const matchesClass = !filterByClass || ing.class === filterByClass;
  return matchesSearch && matchesNamespace && matchesClass;
  });
- }, [isBackendAvailable, ingresses, searchQuery, selectedNamespaces, filterByClass]);
+ }, [serverMode, ingresses, searchQuery, selectedNamespaces, filterByClass]);
+
+ const stats = useMemo(() => ({
+ total: serverMode ? serverTotal : itemsAfterSearchAndNs.length,
+ healthy: itemsAfterSearchAndNs.filter(i => i.status === 'Healthy').length,
+ degraded: itemsAfterSearchAndNs.filter(i => i.status === 'Degraded' || i.status === 'Error').length,
+ tlsEnabled: itemsAfterSearchAndNs.filter(i => i.tls).length,
+ tlsExpiring: 0,
+ }), [itemsAfterSearchAndNs, serverMode, serverTotal]);
 
  const ingressesTableConfig: ColumnConfig<Ingress>[] = useMemo(() => [
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: false },
@@ -282,18 +295,18 @@ export default function Ingresses() {
  }, [sortKey, sortOrder]);
 
  const columnVisibility = useColumnVisibility({ tableId: 'ingresses', columns: INGRESSES_COLUMNS_FOR_VISIBILITY, alwaysVisible: ['name'] });
- const totalFiltered = isBackendAvailable ? serverTotal : filteredIngresses.length;
+ const totalFiltered = serverMode ? serverTotal : filteredIngresses.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredIngresses IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredIngresses : filteredIngresses.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredIngresses : filteredIngresses.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No ingresses' : undefined),
@@ -513,11 +526,11 @@ spec:
 
  {/* Stats Cards - with icons like Deployments */}
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={Route} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Healthy" value={stats.healthy} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
- <ListPageStatCard label="Degraded" value={stats.degraded} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && (columnFilters.status?.has('Degraded') || columnFilters.status?.has('Error'))} onClick={() => setColumnFilter('status', new Set(['Degraded']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Degraded') && 'ring-2 ring-amber-500')} isLoading={isLoading} />
- <ListPageStatCard label="TLS Enabled" value={stats.tlsEnabled} icon={Lock} iconColor="text-green-600" valueClassName="text-green-600" selected={columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')} onClick={() => { if (columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')) setColumnFilter('tls', null); else setColumnFilter('tls', new Set(['Yes'])); }} className={cn(columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes') && 'ring-2 ring-green-600')} isLoading={isLoading} />
- <ListPageStatCard label="TLS Expiring" value={stats.tlsExpiring} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')} onClick={() => { if (columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')) setColumnFilter('tlsExpiring', null); else setColumnFilter('tlsExpiring', new Set(['Yes'])); }} className={cn(columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes') && 'ring-2 ring-amber-500')} isLoading={isLoading} />
+ <ListPageStatCard label="Total" value={stats.total} icon={Route} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Healthy" value={stats.healthy} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Degraded" value={stats.degraded} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && (columnFilters.status?.has('Degraded') || columnFilters.status?.has('Error'))} onClick={() => setColumnFilter('status', new Set(['Degraded']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Degraded') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="TLS Enabled" value={stats.tlsEnabled} icon={Lock} iconColor="text-green-600" valueClassName="text-green-600" selected={columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')} onClick={() => { if (columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')) setColumnFilter('tls', null); else setColumnFilter('tls', new Set(['Yes'])); }} className={cn(columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes') && 'ring-2 ring-green-600')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="TLS Expiring" value={stats.tlsExpiring} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')} onClick={() => { if (columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')) setColumnFilter('tlsExpiring', null); else setColumnFilter('tlsExpiring', new Set(['Yes'])); }} className={cn(columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
  </div>
 
  <ResourceListTableToolbar

@@ -2,6 +2,8 @@ import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useClusterSummaryWithProject } from '@/hooks/useClusterSummary';
 import { useNamespacesFromCluster } from '@/hooks/useNamespacesFromCluster';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PageLayout } from '@/components/layout/PageLayout';
 import {
@@ -173,6 +175,20 @@ function parseMemoryForSort(val: string): number {
  return parseMemory(val) ?? -1; // Returns Mi, null → -1
 }
 
+// ONE definition of the four status cards, shared by every count AND every card click, so the cards
+// always add up to the total and clicking a card shows exactly the pods it counted. (Previously only
+// 4 of the 12 derived statuses were recognised: CrashLoop/ImagePull/OOM/Unknown pods belonged to no
+// card, and the click filtered by raw phase while the card counted derived status.)
+const POD_CARD_STATUSES = {
+  running: ['Running', 'NotReady'],
+  succeeded: ['Succeeded'],
+  pending: ['Pending', 'ContainerCreating'],
+  failed: ['Failed', 'Unknown', 'CrashLoopBackOff', 'ImagePullBackOff', 'CreateContainerError', 'OOMKilled', 'Terminating'],
+} as const;
+type PodCardKey = keyof typeof POD_CARD_STATUSES;
+const podCardCount = (pods: Array<{ status: string }>, key: PodCardKey) =>
+  pods.filter((p) => (POD_CARD_STATUSES[key] as readonly string[]).includes(p.status)).length;
+
 function transformResource(resource: PodResource): Pod {
  const statusPhase = resource.status?.phase;
  const containerStatuses = resource.status?.containerStatuses || [];
@@ -240,7 +256,11 @@ type ListView = 'flat' | 'byNamespace' | 'byNode';
 export default function Pods() {
  const navigate = useNavigate();
  const [searchParams, setSearchParams] = useSearchParams();
- const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') ?? '');
+ // `?q=` deep links win; otherwise restore the search the user had before opening a pod
+ // and coming back via a bare "Back to Pods" link (session-scoped, per cluster + route).
+ const [persistedSearch, setPersistedSearch] = useListSearchState();
+ const [searchQuery, setSearchQueryRaw] = useState(() => searchParams.get('q') ?? persistedSearch);
+ const setSearchQuery = useCallback((next: string) => { setSearchQueryRaw(next); setPersistedSearch(next); }, [setPersistedSearch]);
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away (e.g. opening a
@@ -288,6 +308,16 @@ export default function Pods() {
  });
 
  // Server-side pagination path (backend + informer cache)
+ // Full-set mode: once the whole pod list (< FULL_LIST_LIMIT) is loaded, filter, sort, count and page it
+ // client-side with ONE definition of status — the derived status the cards count and the table shows.
+ // (Server paging used phase=… for the click and derived status for the card, so a card could say
+ // "Pending 4" while the footer said 7 and the rows showed 4.) Server paging stays as first paint and
+ // as the fallback for clusters with >= FULL_LIST_LIMIT pods.
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<PodResource>('pods', undefined, {
+   limit: FULL_LIST_LIMIT,
+   staleTime: 30_000,
+ });
+ const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const {
    data: serverItems,
    isLoading: serverIsLoading,
@@ -299,6 +329,7 @@ export default function Pods() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<PodResource>('pods', selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined, {
+   enabled: !fullSetLoaded,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
@@ -306,6 +337,7 @@ export default function Pods() {
    fieldSelector: statusPhaseFilter ? `status.phase=${statusPhaseFilter}` : undefined,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
  });
+ const serverMode = isBackendAvailable && !fullSetLoaded;
 
  // Wrapped setters that also reset fallback pageIndex (status cards, namespace filter)
  const handleNamespaceChange = useCallback((ns: Set<string>) => {
@@ -317,19 +349,14 @@ export default function Pods() {
    setPageIndex(0);
  }, []);
 
- // Fallback: direct K8s / non-backend mode (limit 500, client-side pagination)
- const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<PodResource>('pods', undefined, {
-   limit: 500,
-   enabled: !isBackendAvailable,
- });
 
  // Unified data surface
- const data = isBackendAvailable ? null : fallbackData;
- const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
- const isError = isBackendAvailable ? serverIsError : fallbackIsError;
- const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
- const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
- const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const data = serverMode ? null : fallbackData;
+ const isLoading = serverMode ? serverIsLoading : fallbackIsLoading;
+ const isError = serverMode ? serverIsError : fallbackIsError;
+ const isFetching = serverMode ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = serverMode ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = serverMode ? serverRefetch : fallbackRefetch;
  const deleteResource = useDeleteK8sResource('pods');
  const patchResource = usePatchK8sResource('pods');
  const createResource = useCreateK8sResource('pods');
@@ -342,11 +369,18 @@ export default function Pods() {
  // In backend mode, serverItems is the current page from the server (already paginated + searched).
  // In fallback mode, fallbackData.items is the full fetched list for client-side processing.
  const rawItems: PodResource[] = useMemo(() => {
-   if (isBackendAvailable) return isConnected ? serverItems : [];
+   if (serverMode) return isConnected ? serverItems : [];
    return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
- }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
+ }, [serverMode, serverItems, fallbackData, isConnected]);
 
  const fullPods: Pod[] = useMemo(() => rawItems.map(transformResource), [rawItems]);
+
+ // The whole pod list (shared React Query cache with the dashboard, so no extra request) —
+ // used ONLY to count stat cards across the cluster rather than the 10 rows on screen.
+ const fullSetPods: Pod[] | null = useMemo(
+   () => (fullSetLoaded && fallbackData ? fallbackData.items.map(transformResource) : null),
+   [fullSetLoaded, fallbackData],
+ );
 
  // Namespace list: use cluster-wide namespace list when backend is available
  // (not just namespaces from the current page of pods)
@@ -372,7 +406,7 @@ export default function Pods() {
  }, [rawItems]);
 
  const currentFilteredPods = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  // Only apply multi-namespace and status filters client-side here.
  return fullPods.filter((pod) => {
@@ -391,7 +425,7 @@ export default function Pods() {
  const matchesNs = selectedNamespaces.size === 0 || selectedNamespaces.has(pod.namespace);
  return matchesSearch && matchesNs;
  });
- }, [isBackendAvailable, fullPods, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, fullPods, debouncedSearch, selectedNamespaces]);
 
  // High-level stats aligned with the current global scope (search + namespace filter)
  // In backend mode, serverTotal is the real count (pre-pagination); page data is just one page.
@@ -400,7 +434,24 @@ export default function Pods() {
  const stats = useMemo(() => {
  const hasFilter = !!debouncedSearch || selectedNamespaces.size > 0 || !!statusPhaseFilter;
 
- if (isBackendAvailable && summaryData?.pod_status && !hasFilter) {
+ // Preferred: count the whole namespace/search-scoped cluster, not the loaded page.
+ // (The status card filter itself is excluded so the cards stay stable while selected.)
+ if (fullSetPods) {
+ const q = debouncedSearch.trim().toLowerCase();
+ const scoped = fullSetPods.filter((p) =>
+ (selectedNamespaces.size === 0 || selectedNamespaces.has(p.namespace)) &&
+ (!q || p.name.toLowerCase().includes(q) || p.namespace.toLowerCase().includes(q)));
+ return {
+ total: scoped.length,
+ running: podCardCount(scoped, 'running'),
+ succeeded: podCardCount(scoped, 'succeeded'),
+ pending: podCardCount(scoped, 'pending'),
+ failed: podCardCount(scoped, 'failed'),
+ isPageOnly: false,
+ };
+ }
+
+ if (serverMode && summaryData?.pod_status && !hasFilter) {
  const ps = summaryData.pod_status;
  return {
  total: summaryData.pod_count,
@@ -416,14 +467,14 @@ export default function Pods() {
  // total uses serverTotal (filter-aware) to show the real count.
  const pods = currentFilteredPods;
  return {
- total: isBackendAvailable && hasFilter ? serverTotal : pods.length,
- running: pods.filter((p) => p.status === 'Running').length,
- succeeded: pods.filter((p) => p.status === 'Succeeded').length,
- pending: pods.filter((p) => p.status === 'Pending').length,
- failed: pods.filter((p) => p.status === 'Failed' || p.status === 'CrashLoopBackOff').length,
- isPageOnly: isBackendAvailable && hasFilter,
+ total: serverMode && hasFilter ? serverTotal : pods.length,
+ running: podCardCount(pods, 'running'),
+ succeeded: podCardCount(pods, 'succeeded'),
+ pending: podCardCount(pods, 'pending'),
+ failed: podCardCount(pods, 'failed'),
+ isPageOnly: serverMode && hasFilter,
  };
- }, [isBackendAvailable, summaryData, currentFilteredPods, debouncedSearch, selectedNamespaces, statusPhaseFilter, serverTotal]);
+ }, [serverMode, summaryData, currentFilteredPods, debouncedSearch, selectedNamespaces, statusPhaseFilter, serverTotal, fullSetPods]);
 
  // Use raw data for initial filter/sort to avoid expensive metrics merging on every render
  const filteredUnsorted = useMemo(() => {
@@ -560,23 +611,23 @@ export default function Pods() {
  }, [filteredPods, fullPods]);
 
  // Pagination: server-side in backend mode, client-side in fallback mode
- const totalFiltered = isBackendAvailable ? serverTotal : filteredPods.length;
+ const totalFiltered = serverMode ? serverTotal : filteredPods.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredPods IS the current page
- const itemsOnPage = isBackendAvailable ? filteredPods : filteredPods.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredPods : filteredPods.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No pods' : undefined),
@@ -882,7 +933,7 @@ export default function Pods() {
  <ListPageHeader
  icon={<Box className="h-6 w-6 text-primary" />}
  title="Pods"
- resourceCount={isBackendAvailable ? serverTotal : filteredPods.length}
+ resourceCount={serverMode ? serverTotal : filteredPods.length}
  subtitle={selectedNamespaces.size > 0 ? `in ${selectedNamespaces.size} namespaces` : 'across all namespaces'}
  demoMode={!isConnected}
  dataUpdatedAt={dataUpdatedAt}
@@ -957,7 +1008,7 @@ export default function Pods() {
  valueClassName="text-emerald-600"
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Running'}
- onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Running' ? null : 'Running'); setColumnFilter('status', statusPhaseFilter === 'Running' ? null : new Set(['Running'])); }}
+ onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Running' ? null : 'Running'); setColumnFilter('status', statusPhaseFilter === 'Running' ? null : new Set<string>(POD_CARD_STATUSES.running)); }}
  className={cn(statusPhaseFilter === 'Running' && 'ring-2 ring-emerald-500')}
  />
  <ListPageStatCard
@@ -968,7 +1019,7 @@ export default function Pods() {
  valueClassName="text-blue-600"
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Succeeded'}
- onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Succeeded' ? null : 'Succeeded'); setColumnFilter('status', statusPhaseFilter === 'Succeeded' ? null : new Set(['Succeeded'])); }}
+ onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Succeeded' ? null : 'Succeeded'); setColumnFilter('status', statusPhaseFilter === 'Succeeded' ? null : new Set<string>(POD_CARD_STATUSES.succeeded)); }}
  className={cn(statusPhaseFilter === 'Succeeded' && 'ring-2 ring-blue-500')}
  />
  <ListPageStatCard
@@ -979,7 +1030,7 @@ export default function Pods() {
  valueClassName="text-amber-600"
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Pending'}
- onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Pending' ? null : 'Pending'); setColumnFilter('status', statusPhaseFilter === 'Pending' ? null : new Set(['Pending'])); }}
+ onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Pending' ? null : 'Pending'); setColumnFilter('status', statusPhaseFilter === 'Pending' ? null : new Set<string>(POD_CARD_STATUSES.pending)); }}
  className={cn(statusPhaseFilter === 'Pending' && 'ring-2 ring-amber-500')}
  />
  <ListPageStatCard
@@ -990,7 +1041,7 @@ export default function Pods() {
  valueClassName="text-rose-600"
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Failed'}
- onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Failed' ? null : 'Failed'); setColumnFilter('status', statusPhaseFilter === 'Failed' ? null : new Set(['Failed', 'CrashLoopBackOff'])); }}
+ onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Failed' ? null : 'Failed'); setColumnFilter('status', statusPhaseFilter === 'Failed' ? null : new Set<string>(POD_CARD_STATUSES.failed)); }}
  className={cn(statusPhaseFilter === 'Failed' && 'ring-2 ring-rose-500')}
  />
  </div>
@@ -1038,7 +1089,7 @@ export default function Pods() {
  }
  footer={
  <p className="text-xs text-muted-foreground tabular-nums">
- {isBackendAvailable ? serverTotal : filteredPods.length} pods
+ {serverMode ? serverTotal : filteredPods.length} pods
  {' · '}
  {selectedNamespaces.size === 0 ? 'all namespaces' : `${selectedNamespaces.size} namespace${selectedNamespaces.size === 1 ? '' : 's'}`}
  {' · '}

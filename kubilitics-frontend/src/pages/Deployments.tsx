@@ -32,6 +32,8 @@ import { applyManifest, CONFIRM_DESTRUCTIVE_HEADER, getDeploymentRolloutHistory,
 import { DeleteConfirmDialog, ScaleDialog, RolloutActionsDialog, MetricBar, parseCpu, parseMemory, calculatePodResourceMax, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, NamespaceFilter } from '@/components/list';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { useQuery } from '@tanstack/react-query';
@@ -216,7 +218,7 @@ type ListView = 'flat' | 'byNamespace' | 'byStrategy';
 
 export default function Deployments() {
  const navigate = useNavigate();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -245,6 +247,15 @@ export default function Deployments() {
  const { isConnected } = useConnectionStatus();
  const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
 
+ // Full-set mode: once the whole list (up to FULL_LIST_LIMIT) has loaded, filter, sort,
+ // count and page client-side so counters, column filters, sorting and search are all
+ // correct across the CLUSTER — not just the 10 rows on screen. Server pagination remains
+ // the first-paint path and the fallback for lists too large to load whole.
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<DeploymentResource>('deployments', undefined, {
+   limit: FULL_LIST_LIMIT,
+   staleTime: 30_000,
+ });
+ const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -258,27 +269,27 @@ export default function Deployments() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<DeploymentResource>('deployments', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ // Counters are shimmering (not wrong) until the full set is in.
+ const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
- // Fallback: direct K8s / non-backend mode
- const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<DeploymentResource>('deployments', undefined, {
-   limit: 500,
-   enabled: !isBackendAvailable,
- });
 
- const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
- const isError = isBackendAvailable ? serverIsError : fallbackIsError;
- const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
- const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
- const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const isLoading = serverMode ? serverIsLoading : fallbackIsLoading;
+ const isError = serverMode ? serverIsError : fallbackIsError;
+ const isFetching = serverMode ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = serverMode ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = serverMode ? serverRefetch : fallbackRefetch;
  const rawItems: DeploymentResource[] = useMemo(() => {
-   if (isBackendAvailable) return isConnected ? serverItems : [];
+   if (serverMode) return isConnected ? serverItems : [];
    return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
- }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
+ }, [serverMode, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('deployments');
  const createResource = useCreateK8sResource('deployments');
  const patchDeployment = usePatchK8sResource('deployments');
@@ -332,20 +343,12 @@ export default function Deployments() {
  }).length;
  }, [eventsForScaleCount.data]);
 
- const stats = useMemo(() => ({
- total: isBackendAvailable ? serverTotal : items.length,
- available: items.filter((i) => i.status === 'Healthy').length,
- progressing: items.filter((i) => i.status === 'Progressing').length,
- degraded: items.filter((i) => i.status === 'Degraded').length,
- paused: items.filter((i) => i.status === 'Paused').length,
- rollingUpdates: items.filter((i) => i.status === 'Progressing').length,
- scaleEvents24h: singleSelectedNamespace ? scaleEvents24h : 0,
- }), [items, isBackendAvailable, serverTotal, singleSelectedNamespace, scaleEvents24h]);
+
 
  const namespaces = useMemo(() => Array.from(new Set(items.map(i => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return items;
  }
@@ -355,7 +358,17 @@ export default function Deployments() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, items, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, items, debouncedSearch, selectedNamespaces]);
+
+ const stats = useMemo(() => ({
+ total: serverMode ? serverTotal : itemsAfterSearchAndNs.length,
+ available: itemsAfterSearchAndNs.filter((i) => i.status === 'Healthy').length,
+ progressing: itemsAfterSearchAndNs.filter((i) => i.status === 'Progressing').length,
+ degraded: itemsAfterSearchAndNs.filter((i) => i.status === 'Degraded').length,
+ paused: itemsAfterSearchAndNs.filter((i) => i.status === 'Paused').length,
+ rollingUpdates: itemsAfterSearchAndNs.filter((i) => i.status === 'Progressing').length,
+ scaleEvents24h: singleSelectedNamespace ? scaleEvents24h : 0,
+ }), [itemsAfterSearchAndNs.length, itemsAfterSearchAndNs, serverMode, serverTotal, singleSelectedNamespace, scaleEvents24h]);
 
  const deploymentsTableConfig: ColumnConfig<Deployment>[] = useMemo(() => {
  const parseReady = (ready: string): number => {
@@ -398,12 +411,12 @@ export default function Deployments() {
    setPageIndex(0);
  }, [sortKey, sortOrder]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const metricsEntries = useMemo(
  () => itemsOnPage.map((i) => ({ namespace: i.namespace, name: i.name })),
@@ -427,21 +440,21 @@ export default function Deployments() {
  }, [rawItems]);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  // Reset to first page when namespace/search filter changes (fallback mode only —
  // backend mode already resets on sort-push above and on explicit filter handlers).
  useEffect(() => {
- if (!isBackendAvailable) setPageIndex(0);
- }, [isBackendAvailable, selectedNamespaces, debouncedSearch]);
+ if (!serverMode) setPageIndex(0);
+ }, [serverMode, selectedNamespaces, debouncedSearch]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No deployments' : undefined),
@@ -677,12 +690,12 @@ spec:
  />
 
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={DeploymentIcon as unknown as React.ComponentType} iconColor="text-primary" isLoading={isLoading} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} />
- <ListPageStatCard label="Available" value={stats.available} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Healthy'); setColumnFilter('status', isOn ? null : new Set(['Healthy'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} />
- <ListPageStatCard label="Progressing" value={stats.progressing} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" isLoading={isLoading} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Progressing'); setColumnFilter('status', isOn ? null : new Set(['Progressing'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} />
- <ListPageStatCard label="Degraded" value={stats.degraded} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" isLoading={isLoading} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Degraded'); setColumnFilter('status', isOn ? null : new Set(['Degraded'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} />
- <ListPageStatCard label="Paused" value={stats.paused} icon={PauseCircle} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Paused')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Paused'); setColumnFilter('status', isOn ? null : new Set(['Paused'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Paused') && 'ring-2 ring-blue-500')} />
- <ListPageStatCard label="Scale Events (24h)" value={stats.scaleEvents24h} icon={Activity} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading} selected={columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')} onClick={() => { if (columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')) setColumnFilter('hadScaleEvent24h', null); else setColumnFilter('hadScaleEvent24h', new Set(['Yes'])); }} className={cn(columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes') && 'ring-2 ring-cyan-500')} />
+ <ListPageStatCard label="Total" value={stats.total} icon={DeploymentIcon as unknown as React.ComponentType} iconColor="text-primary" isLoading={isLoading || statsPending} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} />
+ <ListPageStatCard label="Available" value={stats.available} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Healthy'); setColumnFilter('status', isOn ? null : new Set(['Healthy'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} />
+ <ListPageStatCard label="Progressing" value={stats.progressing} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Progressing'); setColumnFilter('status', isOn ? null : new Set(['Progressing'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} />
+ <ListPageStatCard label="Degraded" value={stats.degraded} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Degraded'); setColumnFilter('status', isOn ? null : new Set(['Degraded'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} />
+ <ListPageStatCard label="Paused" value={stats.paused} icon={PauseCircle} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Paused')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Paused'); setColumnFilter('status', isOn ? null : new Set(['Paused'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Paused') && 'ring-2 ring-blue-500')} />
+ <ListPageStatCard label="Scale Events (24h)" value={stats.scaleEvents24h} icon={Activity} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} selected={columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')} onClick={() => { if (columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')) setColumnFilter('hadScaleEvent24h', null); else setColumnFilter('hadScaleEvent24h', new Set(['Yes'])); }} className={cn(columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes') && 'ring-2 ring-cyan-500')} />
  </div>
 
  <BulkActionBar

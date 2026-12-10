@@ -21,6 +21,8 @@ import { ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_
 import type { StatusPillVariant } from '@/components/list';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useWorkloadMetricsMap } from '@/hooks/useWorkloadMetricsMap';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
@@ -146,7 +148,7 @@ type ListView = 'flat' | 'byNamespace';
 
 export default function DaemonSets() {
  const navigate = useNavigate();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -171,6 +173,15 @@ export default function DaemonSets() {
 
  const { isConnected } = useConnectionStatus();
 
+ // Full-set mode: once the whole list (up to FULL_LIST_LIMIT) has loaded, filter, sort,
+ // count and page client-side so counters, column filters, sorting and search are all
+ // correct across the CLUSTER — not just the 10 rows on screen. Server pagination remains
+ // the first-paint path and the fallback for lists too large to load whole.
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<DaemonSetResource>('daemonsets', undefined, {
+   limit: FULL_LIST_LIMIT,
+   staleTime: 30_000,
+ });
+ const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -184,53 +195,38 @@ export default function DaemonSets() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<DaemonSetResource>('daemonsets', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ // Counters are shimmering (not wrong) until the full set is in.
+ const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
- // Fallback: direct K8s / non-backend mode
- const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<DaemonSetResource>('daemonsets', undefined, {
-   limit: 500,
-   enabled: !isBackendAvailable,
- });
 
- const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
- const isError = isBackendAvailable ? serverIsError : fallbackIsError;
- const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
- const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
- const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const isLoading = serverMode ? serverIsLoading : fallbackIsLoading;
+ const isError = serverMode ? serverIsError : fallbackIsError;
+ const isFetching = serverMode ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = serverMode ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = serverMode ? serverRefetch : fallbackRefetch;
  const rawItems: DaemonSetResource[] = useMemo(() => {
-   if (isBackendAvailable) return isConnected ? serverItems : [];
+   if (serverMode) return isConnected ? serverItems : [];
    return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
- }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
+ }, [serverMode, serverItems, fallbackData, isConnected]);
  const deleteResource = useDeleteK8sResource('daemonsets');
  const patchDaemonSet = usePatchK8sResource('daemonsets');
  const createResource = useCreateK8sResource('daemonsets');
 
  const items: DaemonSet[] = useMemo(() => rawItems.map(transformResource), [rawItems]);
 
- const stats = useMemo(() => {
- const fullyDeployed = items.filter(i => i.desired > 0 && i.available === i.desired).length;
- const partiallyDeployed = items.filter(i => i.desired > 0 && i.ready > 0 && i.ready < i.desired).length;
- const updating = items.filter(i => i.desired > 0 && i.updated < i.desired).length;
- const nodeCoverageAvg = items.length > 0 ? Math.round(items.reduce((s, i) => s + i.nodeCoveragePct, 0) / items.length) : 0;
- return {
- total: isBackendAvailable ? serverTotal : items.length,
- healthy: items.filter(i => i.status === 'Healthy').length,
- progressing: items.filter(i => i.status === 'Progressing').length,
- degraded: items.filter(i => i.status === 'Degraded').length,
- fullyDeployed,
- partiallyDeployed,
- updating,
- nodeCoverageAvg,
- };
- }, [items, isBackendAvailable, serverTotal]);
+
  const namespaces = useMemo(() => Array.from(new Set(items.map(i => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return items;
  }
@@ -239,7 +235,24 @@ export default function DaemonSets() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, items, searchQuery, selectedNamespaces]);
+ }, [serverMode, items, searchQuery, selectedNamespaces]);
+
+ const stats = useMemo(() => {
+ const fullyDeployed = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.available === i.desired).length;
+ const partiallyDeployed = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.ready > 0 && i.ready < i.desired).length;
+ const updating = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.updated < i.desired).length;
+ const nodeCoverageAvg = itemsAfterSearchAndNs.length > 0 ? Math.round(items.reduce((s, i) => s + i.nodeCoveragePct, 0) / itemsAfterSearchAndNs.length) : 0;
+ return {
+ total: serverMode ? serverTotal : itemsAfterSearchAndNs.length,
+ healthy: itemsAfterSearchAndNs.filter(i => i.status === 'Healthy').length,
+ progressing: itemsAfterSearchAndNs.filter(i => i.status === 'Progressing').length,
+ degraded: itemsAfterSearchAndNs.filter(i => i.status === 'Degraded').length,
+ fullyDeployed,
+ partiallyDeployed,
+ updating,
+ nodeCoverageAvg,
+ };
+ }, [itemsAfterSearchAndNs, serverMode, serverTotal]);
 
  const daemonSetsTableConfig: ColumnConfig<DaemonSet>[] = useMemo(() => [
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: true },
@@ -277,12 +290,12 @@ export default function DaemonSets() {
  alwaysVisible: ['name'],
  });
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const metricsEntries = useMemo(
  () => itemsOnPage.map((i) => ({ namespace: i.namespace, name: i.name })),
@@ -319,15 +332,15 @@ export default function DaemonSets() {
  }, [listView, itemsOnPage]);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No daemonsets' : undefined),
@@ -487,11 +500,11 @@ spec:
  />
 
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
- <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => setColumnFilter('status', new Set(['Progressing']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading} />
- <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" isLoading={isLoading} />
- <ListPageStatCard label="Node Coverage" value={stats.nodeCoverageAvg + '%'} icon={Gauge} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading} />
+ <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => setColumnFilter('status', new Set(['Progressing']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Node Coverage" value={stats.nodeCoverageAvg + '%'} icon={Gauge} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} />
  </div>
 
  <BulkActionBar

@@ -15,17 +15,20 @@ export type AIStatus = {
 // Back-compat alias for callsites that still import the old name.
 export type SidecarStatus = AIStatus;
 
+// Cadence: a healthy service doesn't need a heartbeat every 5s from two hooks on
+// every page (status + capabilities were ~12 requests/min while idle). Poll
+// quickly only while the state is in flux, slowly once it is stable.
 export function intervalForState(state: AIStatus['state'] | undefined): number {
   switch (state) {
     case 'ready':
-      return 5000;
+      return 30_000;
     case 'degraded':
-      return 5000;
+      return 10_000;
     case 'unavailable':
     case 'error':
       return 30_000;
     default:
-      return 5000;
+      return 10_000; // not yet known / unknown: retry soon, but not hammering
   }
 }
 

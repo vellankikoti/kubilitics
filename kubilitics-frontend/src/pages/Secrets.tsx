@@ -46,6 +46,8 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { SecretIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -192,7 +194,7 @@ export default function Secrets() {
  const setSelectedItems = (s: Set<string>) => { if (s.size === 0) multiSelect.clearSelection(); else multiSelect.selectAll(Array.from(s)); };
  const patchSecretResource = usePatchK8sResource('secrets');
  const [showCreateWizard, setShowCreateWizard] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -216,6 +218,10 @@ export default function Secrets() {
  });
  const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
 
+ // Full-set mode: `data.allItems` already holds the whole list (FULL_LIST_LIMIT). When it is complete,
+ // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
+ // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
+ const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -229,19 +235,22 @@ export default function Secrets() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sSecret>('secrets', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
- const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
- const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
- const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
- const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
- const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
+ const isError = serverMode ? rowsServerIsError : statsIsError;
+ const isFetching = serverMode ? rowsServerIsFetching : false;
+ const dataUpdatedAt = serverMode ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (serverMode) rowsServerRefetch(); };
  const rowItems: K8sSecret[] = useMemo(() => {
-   return isBackendAvailable && isConnected ? serverItems : [];
- }, [isBackendAvailable, serverItems, isConnected]);
+   return serverMode && isConnected ? serverItems : [];
+ }, [serverMode, serverItems, isConnected]);
 
  // eslint-disable-next-line react-hooks/exhaustive-deps
  const allItems = (data?.allItems ?? []) as K8sSecret[];
@@ -268,7 +277,7 @@ export default function Secrets() {
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return rowItems.map(mapSecret);
  }
@@ -280,7 +289,7 @@ export default function Secrets() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<Secret>[] = useMemo(
  () => [
@@ -355,16 +364,16 @@ export default function Secrets() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((s) => ({
@@ -419,7 +428,7 @@ export default function Secrets() {
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No secrets' : undefined),

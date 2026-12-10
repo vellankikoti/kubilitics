@@ -18,7 +18,9 @@ vi.mock('@/hooks/useClusterOverview', () => ({
   useClusterOverview: () => mockOverview(),
 }));
 
-const mockClusterUtilization = vi.fn();
+// The card must NOT use the per-node metrics fan-out (1 request per node every 30s —
+// 32 requests on a 32-node cluster). Utilization comes from the single /overview call.
+const mockClusterUtilization = vi.fn(() => { throw new Error('ClusterCapacity must not call useClusterUtilization'); });
 vi.mock('@/hooks/useClusterUtilization', () => ({
   useClusterUtilization: () => mockClusterUtilization(),
 }));
@@ -37,7 +39,6 @@ import { ClusterCapacity } from './ClusterCapacity';
 
 function setConnectedDefaults() {
   mockOverview.mockReturnValue({ data: undefined });
-  mockClusterUtilization.mockReturnValue({ utilization: { metricsAvailable: false, cpuTotalMillicores: 0 } });
   mockK8sResourceList.mockReturnValue({ data: undefined, isLoading: false });
   mockReachability.mockReturnValue({ status: 'connected', lastCheckedAt: 't', lastSuccessAt: 't' });
 }
@@ -113,5 +114,33 @@ describe('ClusterCapacity — reachability gate (cluster-connection-state)', () 
     expect(screen.queryByText(/no clusters connected/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/cluster unreachable/i)).not.toBeInTheDocument();
     expect(screen.getByText(/1 node/i)).toBeInTheDocument();
+  });
+
+  describe('utilization comes from the single /overview response (no per-node fan-out)', () => {
+    const nodes = (memory: string) => ({
+      data: { items: Array.from({ length: 4 }, () => ({ status: { allocatable: { cpu: '8', memory, pods: '110' }, capacity: { pods: '110' } } })) },
+      isLoading: false,
+    });
+    const pods = { data: { items: [{ status: { phase: 'Running' }, spec: { containers: [] } }] }, isLoading: false };
+    const arrange = (memory: string) => {
+      setConnectedDefaults();
+      mockOverview.mockReturnValue({ data: { utilization: { cpu_percent: 9, memory_percent: 25, cpu_cores: 3, memory_gib: 100 } } });
+      mockK8sResourceList.mockImplementation((kind: string) => (kind === 'nodes' ? nodes(memory) : kind === 'pods' ? pods : { data: undefined, isLoading: false }));
+    };
+
+    it('shows the server-computed CPU and memory percentages and never calls the per-node hook', () => {
+      arrange('100Gi');
+      render(<TooltipProvider><ClusterCapacity /></TooltipProvider>);
+      expect(mockClusterUtilization).not.toHaveBeenCalled();
+      expect(screen.getByText(/25% actual usage/)).toBeInTheDocument();
+      expect(screen.getByText(/9% actual usage/)).toBeInTheDocument();
+    });
+
+    it('still shows the backend-accurate memory % when the client cannot read node memory', () => {
+      arrange('garbage'); // client-side total unknown -> must not blank the (correct) server percentage
+      render(<TooltipProvider><ClusterCapacity /></TooltipProvider>);
+      expect(screen.getByText(/25% actual usage/)).toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent(/could not be read/i);
+    });
   });
 });

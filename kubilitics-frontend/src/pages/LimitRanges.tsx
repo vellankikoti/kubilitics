@@ -58,6 +58,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 interface LimitRangeItem {
  type: string;
@@ -154,7 +155,7 @@ export default function LimitRanges() {
  const selectedItems = multiSelect.selectedIds;
  const patchLR = usePatchK8sResource('limitranges');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();

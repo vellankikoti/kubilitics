@@ -47,6 +47,8 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { ConfigMapIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -159,7 +161,7 @@ export default function ConfigMaps() {
  const patchCmResource = usePatchK8sResource('configmaps');
  const [showCreateWizard, setShowCreateWizard] = useState(false);
  const [cloneInitialYaml, setCloneInitialYaml] = useState<string | null>(null);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -182,6 +184,10 @@ export default function ConfigMaps() {
  });
  const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
 
+ // Full-set mode: `data.allItems` already holds the whole list (FULL_LIST_LIMIT). When it is complete,
+ // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
+ // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
+ const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -195,19 +201,22 @@ export default function ConfigMaps() {
    total: serverTotal,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sConfigMap>('configmaps', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
- const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
- const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
- const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
- const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
- const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
+ const isError = serverMode ? rowsServerIsError : statsIsError;
+ const isFetching = serverMode ? rowsServerIsFetching : false;
+ const dataUpdatedAt = serverMode ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (serverMode) rowsServerRefetch(); };
  const rowItems: K8sConfigMap[] = useMemo(() => {
-   return isBackendAvailable && isConnected ? serverItems : [];
- }, [isBackendAvailable, serverItems, isConnected]);
+   return serverMode && isConnected ? serverItems : [];
+ }, [serverMode, serverItems, isConnected]);
 
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sConfigMap[], [data?.allItems]);
  const items: ConfigMap[] = useMemo(() => (isConnected ? allItems.map(mapConfigMap) : []), [isConnected, allItems]);
@@ -285,7 +294,7 @@ export default function ConfigMaps() {
  }, []);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return rowItems.map(mapConfigMap);
  }
@@ -297,7 +306,7 @@ export default function ConfigMaps() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<ConfigMap>[] = useMemo(
  () => [
@@ -371,16 +380,16 @@ export default function ConfigMaps() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((cm) => ({
@@ -414,7 +423,7 @@ export default function ConfigMaps() {
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No configmaps' : undefined),

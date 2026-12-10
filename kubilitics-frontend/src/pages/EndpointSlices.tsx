@@ -48,6 +48,7 @@ import { ResizableTableProvider, ResizableTableHead, ResizableTableCell, type Re
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 interface K8sEndpointSlice extends KubernetesResource {
  addressType?: string;
@@ -91,7 +92,7 @@ const ENDPOINTSLICES_COLUMNS_FOR_VISIBILITY = [
 
 export default function EndpointSlices() {
  const navigate = useNavigate();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();

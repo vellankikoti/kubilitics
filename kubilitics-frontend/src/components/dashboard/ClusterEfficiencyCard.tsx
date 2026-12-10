@@ -23,7 +23,7 @@ import {
   Download,
 } from "lucide-react";
 import { useK8sResourceList } from "@/hooks/useKubernetes";
-import { useClusterUtilization } from "@/hooks/useClusterUtilization";
+import { useOverviewUtilization } from "@/hooks/useOverviewUtilization";
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
 import { useBackendConfigStore } from "@/stores/backendConfigStore";
 import { parseCpu, parseMemory, cn } from "@/lib/utils";
@@ -225,8 +225,8 @@ export function ClusterResourceIntelligence() {
     refetchInterval: 30000,
   });
 
-  // Actual usage from metrics-server
-  const { utilization } = useClusterUtilization(currentClusterId ?? undefined);
+  // Actual usage from the single /overview aggregate (no per-node request fan-out)
+  const { utilization } = useOverviewUtilization(currentClusterId ?? undefined);
   const metricsAvailable = utilization.metricsAvailable;
 
   // ── Compute requested resources + namespace breakdown ──
@@ -302,12 +302,8 @@ export function ClusterResourceIntelligence() {
   const gaugeColor = getGaugeColor(efficiencyScore);
 
   // ── Actual usage percentages ──
-  const cpuActualPercent = metricsAvailable && utilization.cpuTotalMillicores > 0
-    ? (utilization.cpuUsedMillicores / utilization.cpuTotalMillicores) * 100
-    : 0;
-  const memActualPercent = metricsAvailable && utilization.memoryTotalBytes > 0
-    ? (utilization.memoryUsedBytes / utilization.memoryTotalBytes) * 100
-    : 0;
+  const cpuActualPercent = metricsAvailable ? utilization.cpuPercent : 0;
+  const memActualPercent = metricsAvailable ? utilization.memoryPercent : 0;
 
   // ── Overprovisioning ──
   const cpuOverprov = metricsAvailable

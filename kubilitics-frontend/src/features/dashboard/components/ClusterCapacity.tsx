@@ -5,7 +5,7 @@
  * Data:
  *   Nodes  → .status.allocatable  (totals)
  *   Pods   → container requests   (reserved)
- *   useClusterUtilization → actual usage from metrics-server
+ *   useClusterOverview   → actual usage (metrics-server, aggregated server-side in ONE call)
  *   useClusterOverview   → fallback utilization %
  */
 import React, { useMemo } from "react";
@@ -15,31 +15,17 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Progress } from "@/components/ui/progress";
 import { useClusterOverview } from "@/hooks/useClusterOverview";
-import { useClusterUtilization } from "@/hooks/useClusterUtilization";
 import { useK8sResourceList } from "@/hooks/useKubernetes";
 import { useClusterReachability } from "@/hooks/useClusterReachability";
 import { Loader2, Server, Cpu, MemoryStick, Hexagon, Info, Layers } from "lucide-react";
 import { EmptyNoClusters } from "@/components/ui/empty-state";
 import { cn } from "@/lib/utils";
-import { parseK8sCpuToMillicores, parseK8sQuantityToBytes } from "@/lib/k8sQuantity";
+import { sumNodeCapacity, sumActivePodRequests, type NodeLike, type PodLike } from "@/lib/clusterCapacity";
 
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
 /* ═══════════════════════════════════════════════════════════════════════════
    Helpers
    ═══════════════════════════════════════════════════════════════════════════ */
-
-// METRICS-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md): previously reimplemented
-// unit parsing locally, including a bug where lowercase decimal unit letters
-// (k/m/g/t/p/e) were treated as valid memory suffixes with the same scale as
-// their uppercase decimal counterparts — not a real Kubernetes quantity
-// suffix for memory — and invalid input silently became 0 via `|| 0`.
-function parseCpuMillis(v: string | number | undefined): number {
-  return parseK8sCpuToMillicores(v ?? null) ?? 0;
-}
-
-function parseMemoryBytes(v: string | number | undefined): number {
-  return parseK8sQuantityToBytes(v ?? null) ?? 0;
-}
 
 function formatCpu(millis: number): string {
   if (millis >= 1000) return `${(millis / 1000).toFixed(1)} cores`;
@@ -218,7 +204,6 @@ export const ClusterCapacity = () => {
   // confusion the user originally reported, just for a different state.
   const isConnecting = reachability.status === 'connecting' || reachability.status === 'unknown';
   const overview = useClusterOverview(clusterId);
-  const { utilization: clusterUtil } = useClusterUtilization(clusterId);
 
   // 2026-12-05: this used to gate on useConnectionStatus().isConnected — a
   // SEPARATE signal (isBackendConfigured && !!activeCluster from
@@ -235,7 +220,7 @@ export const ClusterCapacity = () => {
   // for this component's own branches to disagree with its own data fetch.
   const isReachable = reachability.status === 'connected';
   const { data: nodesData, isLoading: nodesLoading } = useK8sResourceList(
-    "nodes", undefined, { enabled: isReachable },
+    "nodes", undefined, { enabled: isReachable, limit: 5000 },
   );
   const { data: podsData, isLoading: podsLoading } = useK8sResourceList(
     "pods", undefined, { enabled: isReachable, limit: 5000 },
@@ -244,61 +229,45 @@ export const ClusterCapacity = () => {
   const isLoading = nodesLoading || podsLoading;
 
   const cap = useMemo(() => {
-    const nodes = (nodesData?.items ?? []) as Array<{
-      status?: { capacity?: Record<string, string>; allocatable?: Record<string, string> };
-    }>;
-    const pods = (podsData?.items ?? []) as Array<{
-      status?: { phase?: string };
-      spec?: {
-        containers?: Array<{
-          resources?: { requests?: Record<string, string>; limits?: Record<string, string> };
-        }>;
-      };
-    }>;
+    const nodes = (Array.isArray(nodesData?.items) ? nodesData!.items : []) as NodeLike[];
+    const pods = (Array.isArray(podsData?.items) ? podsData!.items : []) as PodLike[];
 
-    // Use allocatable for CPU/Memory (real schedulable resources),
-    // capacity.pods for pod slots (kubelet --max-pods), fallback to allocatable.pods
-    let tCpu = 0, tMem = 0, tPods = 0;
+    // Allocatable for CPU/Memory (real schedulable resources); capacity.pods
+    // for pod slots (kubelet --max-pods), fallback to allocatable.pods.
+    const totals = sumNodeCapacity(nodes);
+    const tCpu = totals.cpuMillis, tMem = totals.memBytes;
+    let tPods = 0;
     for (const n of nodes) {
-      const alloc = n.status?.allocatable ?? {};
-      const capacity = n.status?.capacity ?? {};
-      tCpu += parseCpuMillis(alloc.cpu || capacity.cpu);
-      tMem += parseMemoryBytes(alloc.memory || capacity.memory);
-      // Pod capacity: prefer capacity.pods (kubelet max), then allocatable.pods
-      const podCap = capacity.pods || alloc.pods;
+      const podCap = n.status?.capacity?.pods || n.status?.allocatable?.pods;
       tPods += podCap ? parseInt(String(podCap), 10) || 110 : 110;
     }
 
-    // Count active pods: all non-terminal pods (not Succeeded, not Failed)
-    let rCpu = 0, rMem = 0, aPods = 0;
-    for (const p of pods) {
-      const ph = (p.status?.phase ?? "").toLowerCase();
-      if (ph !== "succeeded" && ph !== "failed") {
-        aPods++;
-        for (const c of p.spec?.containers ?? []) {
-          rCpu += parseCpuMillis(c.resources?.requests?.cpu);
-          rMem += parseMemoryBytes(c.resources?.requests?.memory);
-        }
-      }
+    // Active pods = every non-terminal pod (not Succeeded/Failed): terminal
+    // pods hold no scheduler reservation.
+    const req = sumActivePodRequests(pods);
+    const rCpu = req.cpuMillis, rMem = req.memBytes, aPods = req.activePods;
+
+    // Never present a confident percentage built from a partial total.
+    const cpuUnknown = totals.nodesMissingCpu > 0;
+    const memUnknown = totals.nodesMissingMem > 0;
+    if (memUnknown && totals.badMemSamples.length > 0) {
+      console.warn('[ClusterCapacity] could not read node memory for', totals.nodesMissingMem, 'of', totals.nodeCount, 'nodes; samples:', totals.badMemSamples);
     }
 
-    const hasClusterUtil = clusterUtil.metricsAvailable && clusterUtil.cpuTotalMillicores > 0;
+    // Actual usage comes from the overview's server-side aggregate: ONE metrics-server list
+    // computed in Go with the real Quantity parser. The previous per-node fan-out issued
+    // one request per node every 30s (32 on a 32-node cluster) and re-parsed capacity
+    // client-side.
     const overviewUtil = overview.data?.utilization;
 
     let usedCpuMillis: number, usedMemBytes: number, usedCpuPct: number, usedMemPct: number;
     let hasMetrics: boolean;
 
-    if (hasClusterUtil) {
-      usedCpuMillis = clusterUtil.cpuUsedMillicores;
-      usedMemBytes = clusterUtil.memoryUsedBytes;
-      usedCpuPct = Math.round(clusterUtil.cpuPercent);
-      usedMemPct = Math.round(clusterUtil.memoryPercent);
-      hasMetrics = true;
-    } else if (overviewUtil) {
+    if (overviewUtil) {
       usedCpuPct = overviewUtil.cpu_percent ?? 0;
       usedMemPct = overviewUtil.memory_percent ?? 0;
-      usedCpuMillis = Math.round(tCpu * usedCpuPct / 100);
-      usedMemBytes = Math.round(tMem * usedMemPct / 100);
+      usedCpuMillis = Math.round((overviewUtil.cpu_cores ?? (tCpu * usedCpuPct) / 100000) * 1000);
+      usedMemBytes = Math.round((overviewUtil.memory_gib ?? (tMem * usedMemPct) / 100 / 1024 ** 3) * 1024 ** 3);
       hasMetrics = true;
     } else {
       usedCpuMillis = 0; usedMemBytes = 0; usedCpuPct = 0; usedMemPct = 0;
@@ -313,16 +282,19 @@ export const ClusterCapacity = () => {
       totalMem: tMem, reservedMem: rMem, usedMem: usedMemBytes,
       reservedMemPct: pct(rMem, tMem), usedMemPct,
       hasMetrics,
+      cpuUnknown, memUnknown,
+      nodesMissingMem: totals.nodesMissingMem, nodesMissingCpu: totals.nodesMissingCpu,
     };
-  }, [nodesData, podsData, overview.data?.utilization, clusterUtil]);
+  }, [nodesData, podsData, overview.data?.utilization]);
 
   const hasData = cap.nodeCount > 0;
 
   /* ── Derived display values ── */
-  const cpuPct = cap.hasMetrics ? cap.usedCpuPct : cap.reservedCpuPct;
-  const memPct = cap.hasMetrics ? cap.usedMemPct : cap.reservedMemPct;
-  const cpuLabel = cap.hasMetrics ? "used" : "reserved";
-  const memLabel = cap.hasMetrics ? "used" : "reserved";
+  const cpuPct = cap.hasMetrics ? cap.usedCpuPct : cap.cpuUnknown ? 0 : cap.reservedCpuPct;
+  const memPct = cap.hasMetrics ? cap.usedMemPct : cap.memUnknown ? 0 : cap.reservedMemPct;
+  const cpuLabel = cap.hasMetrics ? "used" : cap.cpuUnknown ? "unknown" : "reserved";
+  const memLabel = cap.hasMetrics ? "used" : cap.memUnknown ? "unknown" : "reserved";
+  const memUnknownNote = `Memory capacity could not be read on ${cap.nodesMissingMem} of ${cap.nodeCount} node${cap.nodeCount !== 1 ? "s" : ""}, so no percentage is shown rather than a wrong one.`;
 
   return (
     <Card className="h-full min-h-[28rem] border-none soft-shadow glass-panel relative overflow-hidden group flex flex-col">
@@ -434,7 +406,7 @@ export const ClusterCapacity = () => {
                 id="memory"
                 percent={memPct}
                 label="Memory"
-                centerLine1={formatMemory(cap.totalMem)}
+                centerLine1={cap.memUnknown ? "n/a" : formatMemory(cap.totalMem)}
                 centerLine2={memLabel}
                 gradientFrom="#a855f7"
                 gradientTo="#ec4899"
@@ -442,6 +414,7 @@ export const ClusterCapacity = () => {
                 tooltipText={
                   <div className="space-y-1">
                     <p className="font-semibold">Memory Capacity</p>
+                    {cap.memUnknown && <p className="text-amber-600">{memUnknownNote}</p>}
                     <p><strong>Total:</strong> {formatMemory(cap.totalMem)}</p>
                     <p><strong>Reserved:</strong> {formatMemory(cap.reservedMem)} ({cap.reservedMemPct}%)</p>
                     {cap.hasMetrics
@@ -492,18 +465,22 @@ export const ClusterCapacity = () => {
                       <MemoryStick className="w-3 h-3" /> Memory reserved
                     </span>
                     <span className="font-semibold tabular-nums">
-                      {formatMemory(cap.reservedMem)} / {formatMemory(cap.totalMem)}
+                      {cap.memUnknown ? `${formatMemory(cap.reservedMem)} reserved` : `${formatMemory(cap.reservedMem)} / ${formatMemory(cap.totalMem)}`}
                     </span>
                   </div>
                   <Progress
-                    value={cap.reservedMemPct}
+                    value={cap.memUnknown ? 0 : cap.reservedMemPct}
                     className="h-1.5 bg-muted/50"
                     indicatorClassName={cn(
                       cap.reservedMemPct >= 90 ? "bg-rose-500" : cap.reservedMemPct >= 75 ? "bg-amber-500" : "bg-emerald-500"
                     )}
                   />
                   <div className="flex justify-between text-[10px] text-muted-foreground">
-                    <span>{cap.reservedMemPct}% reserved</span>
+                    {cap.memUnknown ? (
+                      <span className="text-amber-600" role="status">{memUnknownNote}</span>
+                    ) : (
+                      <span>{cap.reservedMemPct}% reserved</span>
+                    )}
                     {cap.hasMetrics && (
                       <span className="font-medium text-foreground/70">{cap.usedMemPct}% actual usage</span>
                     )}

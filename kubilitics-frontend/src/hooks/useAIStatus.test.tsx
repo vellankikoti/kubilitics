@@ -20,11 +20,11 @@ describe('useAIStatus', () => {
   });
 
   it('intervalForState returns adaptive cadence', () => {
-    expect(intervalForState('ready')).toBe(5000);
-    expect(intervalForState('degraded')).toBe(5000);
+    expect(intervalForState('ready')).toBe(30_000);
+    expect(intervalForState('degraded')).toBe(10_000);
     expect(intervalForState('unavailable')).toBe(30_000);
     expect(intervalForState('error')).toBe(30_000);
-    expect(intervalForState(undefined)).toBe(5000);
+    expect(intervalForState(undefined)).toBe(10_000);
   });
 
   it('fetches status', async () => {

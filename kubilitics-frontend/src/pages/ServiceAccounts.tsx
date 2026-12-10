@@ -62,6 +62,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
 interface ServiceAccountResource extends KubernetesResource {
@@ -164,7 +165,7 @@ export default function ServiceAccounts() {
  const selectedItems = multiSelect.selectedIds;
  const patchSA = usePatchK8sResource('serviceaccounts');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();

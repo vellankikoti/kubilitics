@@ -18,6 +18,8 @@ function isSystemNamespace(ns: string): boolean {
   if (SYSTEM_NAMESPACES.has(ns)) return true;
   return SYSTEM_PREFIXES.some((p) => ns.startsWith(p));
 }
+import { useActiveClusterId } from '@/hooks/useActiveClusterId';
+import { useNamespacesFromCluster } from '@/hooks/useNamespacesFromCluster';
 
 export interface NamespaceFilterProps {
   /** All available namespace names (e.g. from resource list). */
@@ -56,15 +58,36 @@ export function NamespaceFilter({
   className,
 }: NamespaceFilterProps) {
   const [query, setQuery] = useState('');
-  const userNs = useMemo(() => namespaces.filter((n) => !isSystemNamespace(n)), [namespaces]);
-  const systemNs = useMemo(() => namespaces.filter(isSystemNamespace), [namespaces]);
+
+  // The `namespaces` prop is whatever the page happened to derive from its
+  // CURRENT PAGE of rows (10 rows -> at most 10 namespaces), which made it
+  // impossible to filter across a cluster with hundreds of namespaces. Always
+  // offer the cluster's real namespace list, plus anything already selected
+  // (so a selection can never silently disappear from the list).
+  const clusterId = useActiveClusterId();
+  const { data: clusterNamespaces } = useNamespacesFromCluster(clusterId ?? null);
+  const allNamespaces = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...(Array.isArray(clusterNamespaces) ? clusterNamespaces : []),
+          ...namespaces,
+          ...selected,
+        ]),
+      ).sort((a, b) => a.localeCompare(b)),
+    [clusterNamespaces, namespaces, selected],
+  );
+
+  const userNs = useMemo(() => allNamespaces.filter((n) => !isSystemNamespace(n)), [allNamespaces]);
+  const systemNs = useMemo(() => allNamespaces.filter(isSystemNamespace), [allNamespaces]);
 
   const filteredNamespaces = useMemo(() => {
-    if (!query.trim()) return namespaces;
+    if (!query.trim()) return allNamespaces;
     const q = query.trim().toLowerCase();
-    return namespaces.filter((ns) => ns.toLowerCase().includes(q));
-  }, [namespaces, query]);
-  const groups = useMemo(() => groupByProject(filteredNamespaces), [filteredNamespaces]);
+    return allNamespaces.filter((ns) => ns.toLowerCase().includes(q));
+  }, [allNamespaces, query]);
+  const groups = useMemo(() => groupByProject([...filteredNamespaces]), [filteredNamespaces]);
+  const isFiltering = query.trim().length > 0;
 
   const toggle = (ns: string) => {
     const next = new Set(selected);
@@ -75,7 +98,10 @@ export function NamespaceFilter({
 
   const selectOnlyUser = () => onSelectionChange(new Set(userNs));
   const selectOnlySystem = () => onSelectionChange(new Set(systemNs));
-  const selectAll = () => onSelectionChange(new Set(namespaces));
+  const selectAll = () => onSelectionChange(new Set(allNamespaces));
+  // With a search term, "select all" should mean "everything I can see", added
+  // to the current selection — the way people narrow a few hundred namespaces.
+  const selectMatching = () => onSelectionChange(new Set([...selected, ...filteredNamespaces]));
   const clearSelection = () => onSelectionChange(new Set());
 
   const isChip = triggerVariant === 'chip';
@@ -100,12 +126,24 @@ export function NamespaceFilter({
             autoFocus
           />
         </div>
-        <p className="text-xs font-medium text-muted-foreground">Quick select</p>
+        <p className="flex items-baseline justify-between text-xs font-medium text-muted-foreground">
+          <span>Quick select</span>
+          <span className="tabular-nums" aria-live="polite">
+            {selected.size === 0 ? `${allNamespaces.length} namespaces` : `${selected.size} of ${allNamespaces.length} selected`}
+          </span>
+        </p>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" className="gap-1.5" onClick={selectAll} disabled={namespaces.length === 0}>
-            <CheckCheck className="h-3.5 w-3.5" />
-            Select All
-          </Button>
+          {isFiltering ? (
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={selectMatching} disabled={filteredNamespaces.length === 0}>
+              <CheckCheck className="h-3.5 w-3.5" />
+              Select {filteredNamespaces.length} matching
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={selectAll} disabled={allNamespaces.length === 0}>
+              <CheckCheck className="h-3.5 w-3.5" />
+              Select All
+            </Button>
+          )}
           <Button variant="outline" size="sm" onClick={selectOnlyUser} disabled={userNs.length === 0}>
             Only User Namespaces
           </Button>
@@ -131,7 +169,7 @@ export function NamespaceFilter({
                   {list.map((ns) => (
                     <label
                       key={ns}
-                      className="flex items-center gap-2 cursor-pointer rounded px-2 py-1.5 hover:bg-muted/50"
+                      className="flex items-center gap-2 cursor-pointer rounded-md px-2 py-1.5 transition-colors duration-150 hover:bg-muted/60 active:bg-muted"
                     >
                       <Checkbox
                         checked={selected.has(ns)}
@@ -159,7 +197,7 @@ export function NamespaceFilter({
                 variant="outline"
                 size={isChip ? 'sm' : 'default'}
                 className={cn(
-                  'transition-all duration-200',
+                  'transition-colors duration-150',
                   isChip && 'gap-1.5 h-8 rounded-full border-border/80 bg-muted/30 hover:bg-muted/50 font-normal text-muted-foreground hover:text-foreground',
                   isBar && 'w-full min-w-0 justify-between h-10 shrink-0 rounded-lg border border-border bg-background font-medium text-foreground shadow-sm hover:bg-muted/50 hover:border-primary/30 focus-visible:ring-2 focus-visible:ring-primary/20',
                   triggerClassName

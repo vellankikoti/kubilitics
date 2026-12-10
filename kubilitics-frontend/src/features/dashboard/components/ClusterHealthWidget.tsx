@@ -75,7 +75,9 @@ export const ClusterHealthWidget = () => {
   const isLoading = healthScore.isLoading;
   const isError = healthScore.isError;
 
-  const hasOverview = isBackendConfigured && clusterId && overview.data?.health;
+  // While the overview is a not-ready placeholder, useHealthScore already holds a
+  // live direct computation (isEstimate) — never show the placeholder's 100/A.
+  const hasOverview = isBackendConfigured && clusterId && overview.data?.health && !healthScore.isEstimate;
   const score = hasOverview ? overview.data!.health.score : healthScore.score;
   const grade = hasOverview ? overview.data!.health.grade : healthScore.grade;
   const status = hasOverview ? overview.data!.health.status : healthScore.status;
@@ -251,6 +253,11 @@ export const ClusterHealthWidget = () => {
             {insight && (
               <div className="mt-4 pt-3 border-t border-border/50">
                 <p className="text-xs text-muted-foreground leading-relaxed line-clamp-2">{insight}</p>
+                {healthScore.isEstimate && (
+                  <p className="mt-1 text-[10px] text-muted-foreground/80" role="status">
+                    Live estimate from current pods and nodes — the full health engine is still syncing.
+                  </p>
+                )}
                 {(["fair", "degraded", "poor", "unhealthy", "critical"].includes(status)) && (
                   <Link
                     to="/events"
