@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 
 	"github.com/kubilitics/kubilitics-backend/internal/auth"
@@ -113,18 +114,25 @@ func (d *resourceEventDebouncer) Add(resourceType, eventType string, obj interfa
 		if !ok {
 			return
 		}
+		// REL-3: a panic in a timer goroutine would take down the whole
+		// process; contain it and keep the pipeline alive.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ws debouncer: recovered panic flushing %s/%s: %v", entry.resourceType, entry.eventType, r)
+			}
+		}()
 		d.flush(entry.resourceType, entry.eventType, entry.obj)
 	})
 }
 
 // Handler handles WebSocket connections
 type Handler struct {
-	hub            *Hub
-	informerMgr    *k8s.InformerManager
-	ctx            context.Context
-	cfg            *config.Config
-	repo           *repository.SQLiteRepository
-	upgrader       websocket.Upgrader
+	hub         *Hub
+	informerMgr *k8s.InformerManager
+	ctx         context.Context
+	cfg         *config.Config
+	repo        *repository.SQLiteRepository
+	upgrader    websocket.Upgrader
 	// clusterID is the authoritative identity of the cluster this Handler's
 	// informerMgr belongs to (each Handler/InformerManager pair is meant to
 	// be per-cluster — see NewHandler's informerMgr comment). CONTAM-1
@@ -157,7 +165,7 @@ func NewHandler(ctx context.Context, hub *Hub, informerMgr *k8s.InformerManager,
 	if len(allowedOrigins) == 0 {
 		allowedOrigins = []string{"http://localhost:5173", "http://localhost:8190"}
 	}
-	
+
 	originMap := make(map[string]bool)
 	for _, origin := range allowedOrigins {
 		originMap[strings.ToLower(origin)] = true
@@ -333,19 +341,23 @@ func (h *Handler) extractBearer(r *http.Request) string {
 	return ""
 }
 
+// broadcastResourceTypes are the informer kinds whose changes are pushed to
+// WebSocket subscribers (the frontend invalidates the matching list queries).
+var broadcastResourceTypes = []string{
+	"Pod", "Service", "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet",
+	"ConfigMap", "Secret", "Node", "Namespace",
+	"PersistentVolume", "PersistentVolumeClaim",
+	"Job", "CronJob",
+	"Ingress", "IngressClass", "NetworkPolicy",
+	"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding",
+	"ServiceAccount", "Endpoints", "Event",
+	"StorageClass", "HorizontalPodAutoscaler", "PodDisruptionBudget",
+}
+
 // SetupInformerHandlers connects K8s informers to WebSocket broadcasts
 func (h *Handler) SetupInformerHandlers() {
 	// Register handlers for all resource types
-	resourceTypes := []string{
-		"Pod", "Service", "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet",
-		"ConfigMap", "Secret", "Node", "Namespace",
-		"PersistentVolume", "PersistentVolumeClaim",
-		"Job", "CronJob",
-		"Ingress", "IngressClass", "NetworkPolicy",
-		"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding",
-		"ServiceAccount", "Endpoints", "Event",
-		"StorageClass", "HorizontalPodAutoscaler", "PodDisruptionBudget",
-	}
+	resourceTypes := broadcastResourceTypes
 
 	h.eventDebouncer = newResourceEventDebouncer(func(resourceType, eventType string, obj interface{}) {
 		// CONTAM-1: h.clusterID (set via SetClusterID) is this handler's
@@ -353,9 +365,7 @@ func (h *Handler) SetupInformerHandlers() {
 		// empty. BroadcastResourceEvent itself now refuses to broadcast
 		// (fails closed) if this is ever empty, so a caller that forgets
 		// to call SetClusterID cannot silently leak events unscoped.
-		if err := h.hub.BroadcastResourceEvent(h.clusterID, "", eventType, resourceType, obj); err != nil {
-			log.Printf("Failed to broadcast %s event for %s: %v", eventType, resourceType, err)
-		}
+		broadcastInformerEvent(h.hub, h.clusterID, resourceType, eventType, obj)
 	})
 
 	for _, resourceType := range resourceTypes {
@@ -363,5 +373,61 @@ func (h *Handler) SetupInformerHandlers() {
 		h.informerMgr.RegisterHandler(rt, func(eventType string, obj interface{}) {
 			h.eventDebouncer.Add(rt, eventType, obj)
 		})
+	}
+}
+
+// AttachInformerManager is the production wiring between a cluster's
+// InformerManager and this hub: informer ADDED/MODIFIED/DELETED events are
+// debounced and broadcast scoped to clusterID, so the UI sees pod/deployment
+// changes immediately instead of waiting for its 5-minute poll. It uses
+// AddHandler so handlers already registered on im (e.g. the overview cache's)
+// keep working. Must be called before im.Start.
+func (hub *Hub) AttachInformerManager(clusterID string, im *k8s.InformerManager) {
+	if hub == nil || im == nil || clusterID == "" {
+		return
+	}
+	deb := newResourceEventDebouncer(func(resourceType, eventType string, obj interface{}) {
+		broadcastInformerEvent(hub, clusterID, resourceType, eventType, obj)
+	})
+	for _, rt := range broadcastResourceTypes {
+		kind := rt
+		im.AddHandler(kind, func(eventType string, obj interface{}) {
+			deb.Add(kind, eventType, obj)
+		})
+	}
+}
+
+// slimResource reduces a full Kubernetes object to the few fields clients
+// need to decide what to refetch: identity, resourceVersion, and (for pods)
+// phase. REL-3: the previous code marshalled whole objects (managedFields,
+// specs, and Secret/ConfigMap data) for every event of 27 kinds, which burned
+// CPU/GC on large clusters and pushed secret contents over the socket.
+func slimResource(obj interface{}) (map[string]interface{}, string) {
+	acc, err := meta.Accessor(obj)
+	if err != nil {
+		return map[string]interface{}{}, ""
+	}
+	out := map[string]interface{}{
+		"uid":             string(acc.GetUID()),
+		"name":            acc.GetName(),
+		"namespace":       acc.GetNamespace(),
+		"resourceVersion": acc.GetResourceVersion(),
+	}
+	if ts := acc.GetDeletionTimestamp(); ts != nil {
+		out["deleting"] = true
+	}
+	if pod, ok := obj.(*corev1.Pod); ok {
+		out["phase"] = string(pod.Status.Phase)
+	}
+	return out, acc.GetNamespace()
+}
+
+// broadcastInformerEvent publishes one informer event as a slim,
+// namespace-scoped resource_update. Namespace is passed through so the
+// topology cache invalidates only the affected views (REL-2).
+func broadcastInformerEvent(hub *Hub, clusterID, resourceType, eventType string, obj interface{}) {
+	slim, ns := slimResource(obj)
+	if err := hub.BroadcastResourceEvent(clusterID, ns, eventType, resourceType, slim); err != nil {
+		log.Printf("Failed to broadcast %s event for %s: %v", eventType, resourceType, err)
 	}
 }

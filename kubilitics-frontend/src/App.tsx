@@ -1,4 +1,5 @@
 import { Suspense, lazy, useState, useEffect, type ReactNode } from "react";
+import { clearClusterScopedQueries } from '@/lib/clusterSwitch';
 import { useAppZoom } from "@/hooks/useAppZoom";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -214,8 +215,8 @@ const queryClient = new QueryClient({
       networkMode: 'offlineFirst',
       // Retry with backoff: 5s between retries to avoid hammering a dead endpoint.
       // 2 retries (not 3) — faster failure acknowledgment when cluster is truly gone.
-      retry: 2,
-      retryDelay: (attempt: number) => Math.min(1000 * 2 ** attempt, 8000),
+      retry: 1,
+      retryDelay: (attempt: number) => Math.min(1000 * 2 ** attempt, 4000),
       // 60s stale time: data from informer cache is always consistent.
       // WebSocket invalidation triggers refetch when resources actually change.
       // Headlamp uses 3min; 60s is a good balance for Kubilitics.
@@ -223,9 +224,10 @@ const queryClient = new QueryClient({
       // Keep data in cache for 10 minutes after last subscriber unmounts
       // (Headlamp uses 10min TTL on backend cache; align frontend GC)
       gcTime: 10 * 60_000,
-      // Refetch when window regains focus — ensures data is fresh when
-      // user switches back to the app (prevents "Updated 12m ago").
-      refetchOnWindowFocus: true,
+      // FE-5: do NOT refetch every active query on focus. With 1500-pod lists
+      // and a 4000-node topology that is a refetch storm each time the user
+      // alt-tabs. Live data arrives via WebSocket; reconnect reconciles.
+      refetchOnWindowFocus: false,
       // Refetch when connection restored (user reconnects)
       refetchOnReconnect: true,
       // Only refetch on mount if data is stale (>60s old)
@@ -671,8 +673,7 @@ useClusterPresenceStore.subscribe((state) => {
   const nextKey = id ? `${id.name}|${id.serverUrl}` : undefined;
   if (nextKey && nextKey !== _prevClusterKey) {
     _prevClusterKey = nextKey;
-    queryClient.removeQueries({ queryKey: ['k8s'] });
-    queryClient.removeQueries({ queryKey: ['backend'] });
+    clearClusterScopedQueries(queryClient);
   }
 });
 

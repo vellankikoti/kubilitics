@@ -2,6 +2,7 @@ import { ReactNode, useId, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { ComponentErrorBoundary } from '@/components/ui/component-error-boundary';
 
 /**
  * Tabs whose content should stay mounted (hidden) when switching away,
@@ -127,7 +128,7 @@ export function ResourceTabs({ tabs, activeTab, onTabChange, className }: Resour
                 pointerEvents: 'none',
               }}
             >
-              {content}
+              <ComponentErrorBoundary key={tab.id} name={tab.label}>{content}</ComponentErrorBoundary>
             </div>
           );
         }
@@ -142,7 +143,7 @@ export function ResourceTabs({ tabs, activeTab, onTabChange, className }: Resour
             className="min-h-[60vh]"
             role="tabpanel"
           >
-            {content}
+            <ComponentErrorBoundary key={tab.id} name={tab.label}>{content}</ComponentErrorBoundary>
           </motion.div>
         );
       })}

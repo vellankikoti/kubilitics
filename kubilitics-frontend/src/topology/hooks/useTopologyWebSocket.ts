@@ -94,8 +94,15 @@ export function useTopologyWebSocket({
 
       ws.onmessage = (msg) => {
         try {
-          const event: TopologyEvent = JSON.parse(msg.data);
-          eventBufferRef.current.push(event);
+          // Frames may carry several newline-separated messages (REL-7).
+          for (const line of String(msg.data).split('\n')) {
+            if (!line.trim()) continue;
+            try {
+              eventBufferRef.current.push(JSON.parse(line) as TopologyEvent);
+            } catch {
+              // skip malformed line, keep the rest of the burst
+            }
+          }
 
           // Batch events in 100ms windows
           if (!batchTimerRef.current) {

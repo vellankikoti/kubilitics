@@ -35,15 +35,47 @@ export interface BackendWebSocketMessage {
 export interface UseBackendWebSocketOptions {
   clusterId?: string | null;
   onMessage?: (data: BackendWebSocketMessage) => void;
+  /**
+   * Called when the socket re-opens after having been connected before.
+   * Events sent while it was down are gone, so consumers must refetch whatever
+   * they derive from live updates (FE-4: pods stayed "Creating" forever).
+   */
+  onReconnect?: () => void;
   enabled?: boolean;
+}
+
+/**
+ * The backend coalesces queued messages into one text frame separated by
+ * newlines. JSON.parse on the whole frame throws, silently dropping every event
+ * in the burst — exactly when the cluster is busiest (REL-7). Parse per line.
+ */
+export function parseWsFrame(raw: unknown): BackendWebSocketMessage[] {
+  if (typeof raw !== 'string') return [];
+  const out: BackendWebSocketMessage[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed) as BackendWebSocketMessage);
+    } catch (err) {
+      console.warn('[ws] failed to parse WebSocket message:', err, 'raw:', trimmed.slice(0, 200));
+    }
+  }
+  return out;
 }
 
 export function useBackendWebSocket(options: UseBackendWebSocketOptions = {}) {
   const {
     clusterId = null,
     onMessage,
+    onReconnect,
     enabled = true,
   } = options;
+
+  // Latest callbacks via refs so changing identities never tears down the socket.
+  const onReconnectRef = useRef(onReconnect);
+  useEffect(() => { onReconnectRef.current = onReconnect; }, [onReconnect]);
+  const hasConnectedRef = useRef(false);
 
   const isConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
 
@@ -70,6 +102,15 @@ export function useBackendWebSocket(options: UseBackendWebSocketOptions = {}) {
     wsRef.current = ws;
 
     ws.onopen = () => {
+      // Scope the stream to the active cluster: the backend then only sends
+      // this cluster's events and keeps its informers alive for it (REL-4).
+      if (clusterId) {
+        try { ws.send(JSON.stringify({ type: 'subscribe', clusters: [clusterId] })); } catch { /* socket closing */ }
+      }
+      if (hasConnectedRef.current) {
+        try { onReconnectRef.current?.(); } catch (err) { console.warn('[ws] onReconnect failed:', err); }
+      }
+      hasConnectedRef.current = true;
       retryCountRef.current = 0;
       setConnected(true);
       setError(null);
@@ -78,12 +119,13 @@ export function useBackendWebSocket(options: UseBackendWebSocketOptions = {}) {
     };
 
     ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as BackendWebSocketMessage;
+      for (const data of parseWsFrame(event.data)) {
         setLastMessage(data);
-        onMessage?.(data);
-      } catch (parseErr) {
-        console.warn('[ws] failed to parse WebSocket message:', parseErr, 'raw:', typeof event.data === 'string' ? event.data.slice(0, 200) : '(binary)');
+        try {
+          onMessage?.(data);
+        } catch (handlerErr) {
+          console.warn('[ws] message handler threw:', handlerErr);
+        }
       }
     };
 
@@ -183,7 +225,7 @@ export function useBackendWebSocket(options: UseBackendWebSocketOptions = {}) {
     if (enabled && isConfigured) {
       connect();
     }
-    return () => disconnect();
+    return () => { hasConnectedRef.current = false; disconnect(); };
   }, [enabled, clusterId, isConfigured]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reconnect immediately when tab becomes visible again (user switches back).

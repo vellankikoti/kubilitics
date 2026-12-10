@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/metrics"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -380,7 +382,14 @@ func (c *Client) updateHealth(err error, duration time.Duration) {
 	c.healthMu.Lock()
 	defer c.healthMu.Unlock()
 	c.lastCheckedTime = time.Now()
-	if err == nil {
+	// A 4xx reply about one specific object (NotFound, Conflict, Forbidden,
+	// AlreadyExists, Invalid...) is the API server ANSWERING — proof the
+	// cluster is reachable. Recording it as a failure made a single missing
+	// pod or uninstalled CRD flip the whole cluster to "Cluster unreachable"
+	// (reproduced live: GET of a nonexistent pod -> reachable=false until some
+	// later call happened to succeed). Only connectivity/auth/availability
+	// failures count against cluster health.
+	if err == nil || isAPIServerAnswer(err) {
 		c.lastSuccessTime = time.Now()
 		c.lastError = nil
 	} else {
@@ -418,4 +427,20 @@ func NewClientForTest(clientset kubernetes.Interface) *Client {
 		lastSuccessTime: time.Now(),
 	}
 	return client
+}
+
+// isAPIServerAnswer reports whether err is a definitive 4xx response from a
+// live API server about a specific request, as opposed to a failure to get a
+// usable answer. 401 (expired credentials), 408 and 429 are excluded: they
+// mean the cluster cannot serve this user right now and must still surface.
+func isAPIServerAnswer(err error) bool {
+	var st apierrors.APIStatus
+	if !errors.As(err, &st) {
+		return false
+	}
+	code := int(st.Status().Code)
+	if code < 400 || code >= 500 {
+		return false
+	}
+	return code != 401 && code != 408 && code != 429
 }

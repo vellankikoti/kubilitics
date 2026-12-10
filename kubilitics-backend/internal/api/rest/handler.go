@@ -29,7 +29,9 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/intelligence/diff"
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
+	"github.com/kubilitics/kubilitics-backend/internal/pkg/jsonx"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/logger"
+	"github.com/kubilitics/kubilitics-backend/internal/pkg/wsorigin"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/metrics"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/topologyexport"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/validate"
@@ -348,20 +350,11 @@ func (h *Handler) wsCheckOrigin(r *http.Request) bool {
 		// Non-browser clients (curl, wscat) do not send Origin; allow them.
 		return true
 	}
-	originLower := strings.ToLower(strings.TrimRight(origin, "/"))
-	// Always allow localhost origins (desktop app via Tauri + local dev server).
-	if strings.HasPrefix(originLower, "http://localhost") ||
-		strings.HasPrefix(originLower, "https://localhost") ||
-		strings.HasPrefix(originLower, "tauri://localhost") {
-		return true
-	}
-	// Check configured allowed-origins allowlist.
-	for _, allowed := range h.cfg.AllowedOrigins {
-		if strings.ToLower(strings.TrimRight(allowed, "/")) == originLower {
-			return true
-		}
-	}
-	return false
+	// SEC-3: parse and compare scheme+host exactly. The previous prefix match
+	// accepted "http://localhost.evil.com". Loopback hosts (desktop app via
+	// Tauri, local dev server) are always trusted; anything else must be in the
+	// configured allowlist.
+	return wsorigin.Allowed(origin, h.cfg.AllowedOrigins)
 }
 
 // newWSUpgrader returns a websocket.Upgrader that validates the Origin header
@@ -3332,7 +3325,20 @@ func GetPathVars(r *http.Request) map[string]string {
 func respondJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(data)
+	// API-1: never emit `null` for a collection — see jsonx. Normalize is
+	// copy-on-write and a no-op for values with nothing nil.
+	json.NewEncoder(w).Encode(safeNormalize(data))
+}
+
+// safeNormalize applies jsonx.Normalize but can never make a response worse:
+// if the reflective walk panics for an exotic value, the original is used.
+func safeNormalize(data interface{}) (out interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = data
+		}
+	}()
+	return jsonx.Normalize(data)
 }
 
 func respondError(w http.ResponseWriter, status int, message string) {

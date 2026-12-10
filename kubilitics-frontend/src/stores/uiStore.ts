@@ -29,7 +29,7 @@ interface UIState {
 const SIDEBAR_COLLAPSED_KEY = 'kubilitics-sidebar-collapsed';
 
 /** P0-005-T02: Breakpoint at which sidebar auto-collapses */
-const AUTO_COLLAPSE_BREAKPOINT = 1280;
+export const AUTO_COLLAPSE_BREAKPOINT = 1280;
 
 export const useUIStore = create<UIState>()(
     persist(
@@ -97,4 +97,24 @@ export function useSidebarAutoCollapse() {
         mq.addEventListener('change', handleChange as (e: MediaQueryListEvent) => void);
         return () => mq.removeEventListener('change', handleChange as (e: MediaQueryListEvent) => void);
     }, [isSidebarCollapsed, isAutoCollapsed, setSidebarCollapsed, setAutoCollapsed]);
+}
+
+/**
+ * Expand the sidebar when navigating to a section route (Pods, Secrets, …).
+ *
+ * Must use the SAME breakpoint as useSidebarAutoCollapse. With a smaller
+ * cutoff (it used to be 1024px) the two rules fight in a 1024–1279px window:
+ * auto-collapse collapses, this expands, forever → "Maximum update depth
+ * exceeded" and a blank page on every list page.
+ */
+export function useExpandSidebarOnSectionRoute(pathname: string, sectionRoutes: readonly string[]) {
+    const collapsed = useUIStore((s) => s.isSidebarCollapsed);
+    const setCollapsed = useUIStore((s) => s.setSidebarCollapsed);
+    useEffect(() => {
+        const isNarrow = window.matchMedia(`(max-width: ${AUTO_COLLAPSE_BREAKPOINT - 1}px)`).matches;
+        const isSectionRoute = sectionRoutes.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+        if (isSectionRoute && collapsed && !isNarrow) {
+            setCollapsed(false);
+        }
+    }, [pathname, collapsed, setCollapsed, sectionRoutes]);
 }

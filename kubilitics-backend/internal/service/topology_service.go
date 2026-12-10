@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
@@ -44,6 +46,34 @@ type TopologyService interface {
 type topologyService struct {
 	clusterService *clusterService
 	cache          *topologycache.Cache
+	builds         singleflight.Group // coalesces concurrent identical builds (REL-2)
+}
+
+// topologyBuildBudget bounds a shared build. It is detached from any single
+// caller's context so one impatient/cancelled request can't fail the build
+// for every other caller waiting on the same result.
+const topologyBuildBudget = 45 * time.Second
+
+// buildShared runs build once per key no matter how many callers arrive
+// concurrently. A topology rebuild on a 4000-workload cluster is expensive;
+// previously every cache miss (and with live invalidation there were many)
+// started its own full rebuild. Each caller still honours its own ctx.
+func (s *topologyService) buildShared(ctx context.Context, key string, build func(context.Context) (*models.TopologyGraph, error)) (*models.TopologyGraph, error) {
+	ch := s.builds.DoChan(key, func() (interface{}, error) {
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topologyBuildBudget)
+		defer cancel()
+		return build(bctx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		g, _ := res.Val.(*models.TopologyGraph)
+		return g, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // NewTopologyService creates a topology service. If cache is nil or has TTL 0, caching is disabled.
@@ -89,7 +119,9 @@ func (s *topologyService) GetTopology(ctx context.Context, clusterID string, fil
 
 	im := s.clusterService.GetInformerManager(clusterID)
 	engine := topology.NewEngine(client, im)
-	g, err := engine.BuildGraph(ctx, filters, clusterID, maxNodes)
+	g, err := s.buildShared(ctx, fmt.Sprintf("v1|%s|%s|%d", clusterID, filters.Namespace, maxNodes), func(bctx context.Context) (*models.TopologyGraph, error) {
+		return engine.BuildGraph(bctx, filters, clusterID, maxNodes)
+	})
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -133,7 +165,9 @@ func (s *topologyService) GetTopologyWithClient(ctx context.Context, client *k8s
 
 	im := s.clusterService.GetInformerManager(clusterID)
 	engine := topology.NewEngine(client, im)
-	g, err := engine.BuildGraph(ctx, filters, clusterID, maxNodes)
+	g, err := s.buildShared(ctx, fmt.Sprintf("v1|%s|%s|%d", clusterID, filters.Namespace, maxNodes), func(bctx context.Context) (*models.TopologyGraph, error) {
+		return engine.BuildGraph(bctx, filters, clusterID, maxNodes)
+	})
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())

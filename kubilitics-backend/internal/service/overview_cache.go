@@ -59,6 +59,9 @@ type podMetricsSnapshot struct {
 type OverviewCache struct {
 	mu       sync.RWMutex
 	clusters map[string]*clusterEntry
+	// informerHook, when set, is called for every started cluster informer
+	// manager — see SetInformerHook.
+	informerHook func(clusterID string, im *k8s.InformerManager)
 }
 
 func NewOverviewCache() *OverviewCache {
@@ -138,6 +141,15 @@ func (c *OverviewCache) GetOverview(clusterID string) (*models.ClusterOverview, 
 	return entry.overview.Clone(), true
 }
 
+// SetInformerHook registers a callback invoked for every cluster's
+// InformerManager after the cache's own handlers are registered and before
+// the informers start. Used to attach the WebSocket broadcaster.
+func (c *OverviewCache) SetInformerHook(h func(clusterID string, im *k8s.InformerManager)) {
+	c.mu.Lock()
+	c.informerHook = h
+	c.mu.Unlock()
+}
+
 // StartClusterCache initializes and starts informers for a cluster.
 func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string, client *k8s.Client) error {
 	c.mu.Lock()
@@ -210,6 +222,16 @@ func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string,
 		c.updateAlerts(clusterID, eventType, obj)
 		c.notifyStream(clusterID)
 	})
+
+	// Let other consumers (WebSocket broadcaster) subscribe to this cluster's
+	// informer events. Chained via AddHandler, after the handlers above and
+	// before Start.
+	c.mu.RLock()
+	hook := c.informerHook
+	c.mu.RUnlock()
+	if hook != nil {
+		hook(clusterID, im)
+	}
 
 	// Start Informers in background
 	go func() {

@@ -1,6 +1,7 @@
 package topologycache
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,5 +95,51 @@ func TestInvalidateForClusterNamespace_NewKeyFormat(t *testing.T) {
 	// ns2 should survive
 	if _, ok := c.Get("c1", "cluster", "ns2", 0); !ok {
 		t.Error("ns2 entry should survive ns1 invalidation")
+	}
+}
+
+func TestInvalidateForClusterNamespace_AllNamespacesViewAndClusterScoped(t *testing.T) {
+	c := New(10 * time.Second)
+	g := &models.TopologyGraph{Nodes: []models.TopologyNode{{ID: "x"}}}
+	c.Set("c1", "cluster", "", 0, g) // all-namespaces view
+	c.Set("c1", "cluster", "ns1", 0, g)
+	c.Set("c1", "cluster", "ns2", 0, g)
+	c.Set("c2", "cluster", "", 0, g)
+
+	// Event in ns1 must drop ns1 AND the all-namespaces view, not ns2.
+	c.InvalidateForClusterNamespace("c1", "ns1")
+	if _, ok := c.Get("c1", "cluster", "", 0); ok {
+		t.Error("all-namespaces view must be invalidated by a namespaced event")
+	}
+	if _, ok := c.Get("c1", "cluster", "ns1", 0); ok {
+		t.Error("ns1 view must be invalidated")
+	}
+	if _, ok := c.Get("c1", "cluster", "ns2", 0); !ok {
+		t.Error("ns2 view must survive")
+	}
+
+	// Cluster-scoped event (ns "") drops everything for that cluster only.
+	c.InvalidateForClusterNamespace("c1", "")
+	if _, ok := c.Get("c1", "cluster", "ns2", 0); ok {
+		t.Error("cluster-scoped event must invalidate all c1 views")
+	}
+	if _, ok := c.Get("c2", "cluster", "", 0); !ok {
+		t.Error("other clusters must be untouched")
+	}
+}
+
+func TestSetSweepsExpiredEntries(t *testing.T) {
+	c := New(time.Millisecond)
+	g := &models.TopologyGraph{Nodes: []models.TopologyNode{{ID: "x"}}}
+	for i := 0; i < 31; i++ {
+		c.Set("c1", "cluster", "ns"+strconv.Itoa(i), 0, g)
+	}
+	time.Sleep(5 * time.Millisecond)
+	c.Set("c1", "cluster", "final", 0, g) // 32nd set triggers sweep
+	c.mu.RLock()
+	n := len(c.store)
+	c.mu.RUnlock()
+	if n != 1 {
+		t.Fatalf("expected expired entries swept, store has %d", n)
 	}
 }

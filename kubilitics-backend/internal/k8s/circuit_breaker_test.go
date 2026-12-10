@@ -286,3 +286,22 @@ func TestContainsAny(t *testing.T) {
 		}
 	}
 }
+
+func TestCircuitBreaker_CallerCancellationDoesNotTrip(t *testing.T) {
+	cb := NewCircuitBreaker("c")
+	for i := 0; i < 10; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = cb.Execute(ctx, func() error { return ctx.Err() })
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("caller cancellation must not open the breaker, state=%v", cb.State())
+	}
+	// Genuine failures still trip it.
+	for i := 0; i < 10; i++ {
+		_ = cb.Execute(context.Background(), func() error { return errors.New("dial tcp: connection refused") })
+	}
+	if cb.State() != StateOpen {
+		t.Fatalf("real failures must open the breaker, state=%v", cb.State())
+	}
+}

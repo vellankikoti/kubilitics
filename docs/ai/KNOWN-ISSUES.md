@@ -1600,3 +1600,30 @@ at the next upstream release of the relevant tool.
   existing message; connecting and unreachable each get their own
   distinct message, never the generic "No Pods found"). Full frontend
   suite (`tsc`, `vitest run` — 142 files/1122 tests, 1 skipped) clean.
+
+- **P0 — dashboard flips to "Cluster unreachable" on a healthy cluster, and
+  pod status stays stale (2026-12-10).** User report on v1.2.6: dashboard
+  works briefly then shows `Cluster unreachable ... the server could not
+  find the requested resource`; created pods show `ContainerCreating` in the
+  UI until the user navigates away and waits, while `kubectl` shows Running.
+  Two independent root causes, both reproduced live before fixing:
+  1. `k8s.Client.updateHealth` (called from Get/List/Patch/DeleteResource)
+     recorded EVERY error as a cluster-health failure, including 4xx answers
+     like NotFound. `HealthStatus()` → presence `reachable` → the UI banner.
+     One GET of a missing pod (or a list of an uninstalled kind such as VPA)
+     flipped the cluster to unreachable, sticky until some later live call
+     succeeded. Fix: `isAPIServerAnswer` — a 4xx other than 401/408/429 proves
+     the API server is reachable and counts as success. Tests:
+     `internal/k8s/client_health_apierror_test.go`.
+  2. The WebSocket hub had NO event source in production:
+     `Handler.SetupInformerHandlers()` was only ever called from a test
+     (main.go: "informer setup would be done when a cluster is added" — never
+     was). The frontend relies on `resource_update` events with a 5-minute poll
+     as a fallback, so nothing updated in real time. Live probe: pod created
+     and Running in <30s, zero WS events. Fix: `Hub.AttachInformerManager`
+     (debounced, cluster-scoped), `InformerManager.AddHandler` (chains instead
+     of `RegisterHandler`'s overwrite, so OverviewCache's handlers survive),
+     `OverviewCache.SetInformerHook`, wired in `cmd/server/main.go`. Tests:
+     `internal/api/websocket/attach_informer_test.go`.
+  Lesson: the earlier "do not activate" note on the dormant WS path predates
+  the CONTAM-1 cluster-scoping fix; the path is now scoped and enabled.

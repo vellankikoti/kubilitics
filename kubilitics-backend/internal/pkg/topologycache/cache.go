@@ -22,6 +22,7 @@ type Cache struct {
 	ttl   time.Duration
 	mu    sync.RWMutex
 	store map[string]*entry
+	sets  uint64
 }
 
 // New returns a cache with the given TTL. If ttl <= 0, Get will always miss (cache disabled).
@@ -68,7 +69,13 @@ func (c *Cache) Set(clusterID, mode, namespace string, depth int, graph *models.
 	k := key(clusterID, mode, namespace, depth)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.store[k] = &entry{graph: graph, expAt: time.Now().Add(c.ttl)}
+	now := time.Now()
+	c.store[k] = &entry{graph: graph, expAt: now.Add(c.ttl)}
+	// Bound memory: expired entries are otherwise only skipped on Get, never freed.
+	c.sets++
+	if c.sets%32 == 0 {
+		c.sweepExpiredLocked(now)
+	}
 }
 
 // InvalidateForCluster removes all cached entries for the cluster (any namespace).
@@ -83,18 +90,40 @@ func (c *Cache) InvalidateForCluster(clusterID string) {
 	}
 }
 
-// InvalidateForClusterNamespace removes all entries for the given clusterID and namespace
-// regardless of mode/depth. This is the safe approach since callers may not know
-// which modes are cached.
+// InvalidateForClusterNamespace removes every cached view that an event in
+// `namespace` can affect: views scoped to that namespace AND the
+// all-namespaces view (namespace ""). An empty namespace means a
+// cluster-scoped change (Node, PV, StorageClass, ...) which affects every
+// view of the cluster, so the whole cluster is invalidated (REL-2).
+// Mode and depth are ignored; callers can't know which are cached.
 func (c *Cache) InvalidateForClusterNamespace(clusterID, namespace string) {
+	if namespace == "" {
+		c.InvalidateForCluster(clusterID)
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// With the new key format (clusterID|mode|namespace|depth), we need to scan
-	// for all entries matching the clusterID and namespace components.
 	prefix := clusterID + "|"
-	needle := "|" + namespace + "|"
 	for k := range c.store {
-		if strings.HasPrefix(k, prefix) && strings.Contains(k, needle) {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		// remainder is "mode|namespace|depth"
+		parts := strings.Split(k[len(prefix):], "|")
+		if len(parts) < 3 {
+			continue
+		}
+		ns := parts[1]
+		if ns == namespace || ns == "" {
+			delete(c.store, k)
+		}
+	}
+}
+
+// sweepExpiredLocked drops expired entries (REL-11). Caller holds c.mu.
+func (c *Cache) sweepExpiredLocked(now time.Time) {
+	for k, e := range c.store {
+		if e == nil || now.After(e.expAt) {
 			delete(c.store, k)
 		}
 	}

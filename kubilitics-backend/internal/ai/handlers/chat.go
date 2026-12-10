@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -12,6 +13,7 @@ import (
 	"github.com/kubilitics/kubilitics-backend/internal/ai/types"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/safego"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/tracing"
+	"github.com/kubilitics/kubilitics-backend/internal/pkg/wsorigin"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
@@ -27,10 +29,30 @@ func recordEvent(ev *kotgv1.AssistantEvent) {
 	proxy.RecordEventByPhase(string(phase), evType)
 }
 
-// upgrader accepts any origin; cross-origin enforcement happens upstream
-// in the parent HTTP middleware (CORS + auth).
+// allowedOrigins is the configured extra-origin allowlist (SEC-2), set once at
+// startup via SetAllowedOrigins.
+var allowedOrigins atomic.Value // []string
+
+// SetAllowedOrigins configures which non-loopback origins may open the chat
+// WebSocket. Loopback origins (desktop app, local dev) are always allowed.
+func SetAllowedOrigins(origins []string) { allowedOrigins.Store(append([]string(nil), origins...)) }
+
+// checkChatOrigin enforces the Origin header on the upgrade. CORS does NOT
+// apply to WebSocket handshakes, so the previous "accept any origin" let any
+// web page the user visited drive the AI tools through ws://localhost
+// (cross-site WebSocket hijacking). A missing Origin means a non-browser
+// client, which cannot be a cross-site request, and is allowed.
+func checkChatOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	extra, _ := allowedOrigins.Load().([]string)
+	return wsorigin.Allowed(origin, extra)
+}
+
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: checkChatOrigin,
 }
 
 // wsFrame is the envelope exchanged with the browser. Payload is opaque

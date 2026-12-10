@@ -64,7 +64,7 @@ import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useResourceCounts } from '@/hooks/useResourceCounts';
 import { useMetalLBInstalled } from '@/hooks/useMetalLBInstalled';
-import { useUIStore } from '@/stores/uiStore';
+import { useUIStore, useExpandSidebarOnSectionRoute } from '@/stores/uiStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { RecentResources } from '@/components/layout/RecentResources';
 import { useHoverPrefetch } from '@/hooks/useHoverPrefetch';
@@ -1016,14 +1016,8 @@ export function Sidebar() {
     return () => mql.removeEventListener('change', handleChange);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Expand sidebar when navigating to section routes
-  useEffect(() => {
-    const isMobile = window.matchMedia('(max-width: 1023px)').matches;
-    const isSectionRoute = SECTION_ROUTES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
-    if (isSectionRoute && collapsed && !isMobile) {
-      setCollapsed(false);
-    }
-  }, [pathname, collapsed, setCollapsed]);
+  // Expand sidebar when navigating to section routes (shares the auto-collapse breakpoint)
+  useExpandSidebarOnSectionRoute(pathname, SECTION_ROUTES);
 
   const fullContent = (
     <div className="flex flex-col flex-1 min-h-0 bg-slate-50/10 dark:bg-transparent">

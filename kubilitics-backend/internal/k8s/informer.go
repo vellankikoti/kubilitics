@@ -154,6 +154,42 @@ type auxInformerFactory struct {
 // back to the direct API, same as before this change.
 var draCandidateVersions = []string{"v1", "v1beta2", "v1beta1"}
 
+// discoveryCallTimeout bounds each discovery round-trip (REL-6). The shared
+// rest.Config deliberately has no global Timeout (it would kill long-lived
+// watches), so discovery gets its own client with one. Without this an
+// unreachable cluster blocked informer construction — and every request
+// queued behind that cluster's lifecycle lock — for the OS TCP timeout.
+const discoveryCallTimeout = 10 * time.Second
+
+// discoverGroupVersion calls ServerResourcesForGroupVersion but returns after
+// discoveryCallTimeout no matter what. The call takes no context, so it is run
+// in a goroutine; if the cluster is unreachable the goroutine finishes when the
+// OS-level dial times out, but the caller (informer construction, holding the
+// cluster's lifecycle lock) is released immediately. Going through the
+// existing Clientset keeps fakes in tests working.
+func discoverGroupVersion(client *Client, groupVersion string) (*metav1.APIResourceList, error) {
+	type result struct {
+		list *metav1.APIResourceList
+		err  error
+	}
+	ch := make(chan result, 1) // buffered: the goroutine never blocks if we gave up
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ch <- result{err: fmt.Errorf("discovery panicked: %v", r)}
+			}
+		}()
+		l, err := client.Clientset.Discovery().ServerResourcesForGroupVersion(groupVersion)
+		ch <- result{l, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.list, r.err
+	case <-time.After(discoveryCallTimeout):
+		return nil, fmt.Errorf("discovery of %s timed out after %v", groupVersion, discoveryCallTimeout)
+	}
+}
+
 // clusterServesResources reports whether the connected cluster's API server
 // currently serves every named resource under the given "group/version"
 // string. Used to gate every aux informer whose API group may not be
@@ -168,7 +204,7 @@ func clusterServesResources(client *Client, groupVersion string, resourceNames .
 	if client == nil || client.Clientset == nil {
 		return false
 	}
-	list, err := client.Clientset.Discovery().ServerResourcesForGroupVersion(groupVersion)
+	list, err := discoverGroupVersion(client, groupVersion)
 	if err != nil || list == nil {
 		return false
 	}
@@ -273,6 +309,40 @@ func NewInformerManager(client *Client) *InformerManager {
 // RegisterHandler registers an event handler for a resource type
 func (im *InformerManager) RegisterHandler(resourceType string, handler ResourceEventHandler) {
 	im.handlers[resourceType] = handler
+}
+
+// AddHandler registers an additional event handler for a resource type
+// WITHOUT replacing one already registered (RegisterHandler overwrites).
+// Use this when several independent consumers (overview cache, WebSocket
+// broadcaster) listen to the same kind on the same manager. Like
+// RegisterHandler it must be called before Start.
+func (im *InformerManager) AddHandler(resourceType string, handler ResourceEventHandler) {
+	handler = recoverHandler(resourceType, handler)
+	prev, ok := im.handlers[resourceType]
+	if !ok || prev == nil {
+		im.handlers[resourceType] = handler
+		return
+	}
+	prev = recoverHandler(resourceType, prev)
+	im.handlers[resourceType] = func(eventType string, obj interface{}) {
+		prev(eventType, obj)
+		handler(eventType, obj)
+	}
+}
+
+// recoverHandler isolates a handler: informer callbacks run on client-go's
+// processor goroutine, so a panic in one consumer (overview cache, WS
+// broadcaster) would otherwise kill the whole process or skip the sibling
+// handlers chained after it (REL-9).
+func recoverHandler(kind string, h ResourceEventHandler) ResourceEventHandler {
+	return func(eventType string, obj interface{}) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("informer handler for %s panicked on %s (recovered): %v", kind, eventType, r)
+			}
+		}()
+		h(eventType, obj)
+	}
 }
 
 // Start starts all informers

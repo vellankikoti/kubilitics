@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { AlertCircle, RefreshCw, Home } from 'lucide-react';
 import { ErrorTracker } from '@/lib/errorTracker';
+import { friendlyErrorMessage, isProgrammingError, technicalDetails } from '@/lib/friendlyError';
 import { CrashReportDialog } from '@/components/CrashReportDialog';
 
 interface Props {
@@ -122,8 +123,14 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
                         {this.props.routeName ? `Failed to load ${this.props.routeName}` : 'Page error'}
                     </h2>
                     <p className="text-sm text-muted-foreground mb-2 max-w-sm">
-                        {this.state.error?.message || 'An unexpected error occurred loading this page.'}
+                        {friendlyErrorMessage(this.state.error, 'An unexpected error occurred loading this page.')}
                     </p>
+                    {this.state.error && isProgrammingError(this.state.error) && (
+                        <details className="text-xs text-muted-foreground max-w-md">
+                            <summary className="cursor-pointer">Details</summary>
+                            <pre className="mt-1 whitespace-pre-wrap break-words text-left font-mono">{technicalDetails(this.state.error)}</pre>
+                        </details>
+                    )}
                     <div className="flex gap-2 mt-4">
                         {this.props.onGoBack && (
                             <Button variant="outline" size="sm" onClick={this.props.onGoBack}>

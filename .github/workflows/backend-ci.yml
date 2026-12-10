@@ -43,6 +43,8 @@ jobs:
         kubectl version --client --output=json
 
     - name: Run tests
+      # TEST-3: explicit bash enables pipefail so `go test | tee` cannot mask failures.
+      shell: bash
       run: |
         mkdir -p $GITHUB_WORKSPACE/test_reports/backend
         cd kubilitics-backend
