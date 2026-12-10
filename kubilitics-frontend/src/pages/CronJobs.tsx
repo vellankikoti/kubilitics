@@ -25,6 +25,7 @@ import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, t
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
 import type { StatusPillVariant } from '@/components/list';
@@ -230,6 +231,7 @@ export default function CronJobs() {
    staleTime: 30_000,
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
+ const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -301,8 +303,6 @@ export default function CronJobs() {
  active: activeCount,
  suspended: itemsAfterSearchAndNs.filter((i) => i.status === 'Suspended').length,
  onSchedule,
- overdue: 0,
- successRate7d: '-',
  };
  }, [itemsAfterSearchAndNs, serverMode, serverTotal]);
 
@@ -314,6 +314,7 @@ export default function CronJobs() {
  { columnId: 'namespace', getValue: (c: CronJob) => c.namespace, sortable: true, filterable: true },
  { columnId: 'status', getValue: (c: CronJob) => c.status, sortable: true, filterable: true },
  { columnId: 'hasActiveJobs', getValue: (c: CronJob) => c.active > 0 ? 'Yes' : 'No', sortable: true, filterable: true },
+ { columnId: 'hasRun', getValue: (c: CronJob) => (c.lastSchedule !== '-' ? 'Yes' : 'No'), sortable: false, filterable: true },
  { columnId: 'schedule', getValue: (c: CronJob) => c.schedule, sortable: true, filterable: false },
  { columnId: 'lastSchedule', getValue: (c: CronJob) => c.lastSchedule, sortable: true, filterable: false },
  { columnId: 'nextSchedule', getValue: (c: CronJob) => c.nextSchedule, sortable: true, filterable: false },
@@ -570,13 +571,12 @@ spec:
  ) : undefined}
  />
 
- <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
+ <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
  <ListPageStatCard label="Total" value={stats.total} icon={CronJobIcon as unknown as React.ComponentType<{ className?: string }>} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
  <ListPageStatCard label="Active" value={stats.active} icon={Clock} iconColor="text-cyan-500" valueClassName="text-cyan-600" selected={columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes')} onClick={() => setColumnFilter('hasActiveJobs', new Set(['Yes']))} className={cn(columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes') && 'ring-2 ring-cyan-500')} isLoading={isLoading || statsPending} />
  <ListPageStatCard label="Suspended" value={stats.suspended} icon={Pause} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Suspended')} onClick={() => setColumnFilter('status', new Set(['Suspended']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Suspended') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="On Schedule" value={stats.onSchedule} icon={CalendarCheck} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Overdue" value={stats.overdue} icon={Timer} iconColor="text-muted-foreground" isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Success Rate (7d)" value={stats.successRate7d} icon={Gauge} iconColor="text-muted-foreground" isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Has Run" selected={columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes')} onClick={() => setColumnFilter('hasRun', columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') && 'ring-2 ring-primary')} value={stats.onSchedule} icon={CalendarCheck} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} />
  </div>
 
  <BulkActionBar

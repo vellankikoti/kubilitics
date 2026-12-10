@@ -328,6 +328,8 @@ export interface ConfigMapStats {
   immutable: number;
   inUse: number;
   unused: number;
+  /** "namespace/name" -> number of pods referencing the ConfigMap */
+  usedBy?: Record<string, number>;
 }
 
 /**
@@ -342,6 +344,23 @@ export async function getConfigMapStats(
 ): Promise<ConfigMapStats> {
   const path = `clusters/${encodeURIComponent(clusterId)}/resources/configmaps/stats`;
   return backendRequest<ConfigMapStats>(baseUrl, path);
+}
+
+/** Response shape for GET .../resources/services/stats */
+export interface ServiceStats {
+  /** "namespace/name" -> ready/total endpoint addresses */
+  endpoints: Record<string, { ready: number; total: number }>;
+  /** "namespace/name" of pod-backed services with no ready or some not-ready addresses */
+  unhealthy: string[];
+}
+
+/**
+ * GET .../resources/services/stats
+ * One cache pass on the backend; replaces one /endpoints request per row.
+ */
+export async function getServiceStats(baseUrl: string, clusterId: string): Promise<ServiceStats> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/services/stats`;
+  return backendRequest<ServiceStats>(baseUrl, path);
 }
 
 /** Response shape for GET .../resources/secrets/stats */

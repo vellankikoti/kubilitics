@@ -51,14 +51,15 @@ import { useK8sResourceList, useServerPaginatedResourceList, useDeleteK8sResourc
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { useQueries } from '@tanstack/react-query';
-import { getServiceEndpoints } from '@/services/backendApiClient';
+import { useQuery } from '@tanstack/react-query';
+import { getServiceStats } from '@/services/backendApiClient';
 import { DeleteConfirmDialog, PortForwardDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { ResourceExportDropdown, ListPagination, PAGE_SIZE_OPTIONS, ResourceCommandBar, resourceTableRowClassName, ROW_MOTION, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, StatusPill, ListViewSegmentedControl, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, NamespaceBadge, ResourceListTableToolbar, ListSearchInput, NamespaceFilter, type StatusPillVariant } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { ServiceIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
@@ -101,6 +102,7 @@ interface Service {
  age: string;
  creationTimestamp?: string;
  status: 'Healthy' | 'Pending' | 'Error';
+ hasUnhealthyEndpoints: 'Yes' | 'No';
  containers: Array<{ name: string; ports?: Array<{ containerPort: number; name?: string; protocol?: string }> }>;
 }
 
@@ -197,6 +199,7 @@ function transformServiceResource(resource: ServiceResource): Service {
  externalIP,
  ports,
  endpoints: '—',
+ hasUnhealthyEndpoints: 'No',
  selector,
  sessionAffinity,
  trafficPolicy,
@@ -252,6 +255,7 @@ export default function Services() {
    staleTime: 30_000,
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
+ const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -290,7 +294,30 @@ export default function Services() {
  const createResource = useCreateK8sResource('services');
  const patchServiceResource = usePatchK8sResource('services');
 
- const services: Service[] = useMemo(() => rawItems.map(transformServiceResource), [rawItems]);
+ // Endpoint health for every service comes from ONE backend call (a single
+ // cache pass over Services + Endpoints) instead of one /endpoints request per
+ // visible row. It feeds the Endpoints column, the "Unhealthy Endpoints" card
+ // and its column filter, so all three always agree.
+ const serviceStatsQuery = useQuery({
+ queryKey: ['service-stats', clusterId],
+ queryFn: () => getServiceStats(backendBaseUrl!, clusterId!),
+ // backendBaseUrl === '' is a valid same-origin config; do not gate on it being truthy.
+ enabled: !!(isBackendConfigured && clusterId),
+ staleTime: 30_000,
+ });
+ const serviceStats = serviceStatsQuery.data;
+ const services: Service[] = useMemo(() => {
+ const unhealthy = new Set(serviceStats?.unhealthy ?? []);
+ return rawItems.map(transformServiceResource).map((svc) => {
+ const key = `${svc.namespace}/${svc.name}`;
+ const ep = serviceStats?.endpoints?.[key];
+ return {
+ ...svc,
+ endpoints: ep ? (ep.total > 0 ? `${ep.ready}/${ep.total}` : '—') : svc.endpoints,
+ hasUnhealthyEndpoints: unhealthy.has(key) ? 'Yes' as const : 'No' as const,
+ };
+ });
+ }, [rawItems, serviceStats]);
 
 
 
@@ -329,7 +356,7 @@ export default function Services() {
  loadBalancerPending,
  loadBalancerProvisioned,
  externalName,
- unhealthyEndpoints: 0, // computed from endpointsMap after first page load; optional enhancement
+ unhealthyEndpoints: itemsAfterSearchAndNs.filter(s => s.hasUnhealthyEndpoints === 'Yes').length,
  };
  }, [itemsAfterSearchAndNs, serverMode, serverTotal]);
 
@@ -345,7 +372,7 @@ export default function Services() {
  { columnId: 'selector', getValue: (i) => i.selector, sortable: true, filterable: false },
  { columnId: 'sessionAffinity', getValue: (i) => i.sessionAffinity, sortable: true, filterable: true },
  { columnId: 'trafficPolicy', getValue: (i) => i.trafficPolicy, sortable: true, filterable: true },
- { columnId: 'hasUnhealthyEndpoints', getValue: () => 'No', sortable: false, filterable: true },
+ { columnId: 'hasUnhealthyEndpoints', getValue: (i) => i.hasUnhealthyEndpoints, sortable: false, filterable: true },
  {
    columnId: 'age',
    getValue: (i) => i.age,
@@ -401,34 +428,6 @@ export default function Services() {
  return next;
  });
  };
-
- const endpointQueries = useQueries({
- queries: itemsOnPage.map((svc) => ({
- queryKey: ['service-endpoints-list', clusterId, svc.namespace, svc.name],
- queryFn: () => getServiceEndpoints(backendBaseUrl!, clusterId!, svc.namespace, svc.name),
- // backendBaseUrl === '' is a valid same-origin config (dev proxy / in-cluster nginx).
- // Do NOT gate on backendBaseUrl being truthy — empty-string disables every query.
- enabled: !!(isBackendConfigured && clusterId && itemsOnPage.length > 0),
- staleTime: 30_000,
- })),
- });
- const endpointsMap = useMemo(() => {
- const m: Record<string, string> = {};
- endpointQueries.forEach((q, i) => {
- if (itemsOnPage[i] && q.data && typeof q.data === 'object' && q.data !== null) {
- const ep = q.data as { subsets?: Array<{ addresses?: unknown[]; notReadyAddresses?: unknown[] }> };
- const subsets = ep.subsets ?? [];
- let ready = 0;
- let total = 0;
- for (const sub of subsets) {
- ready += (sub.addresses ?? []).length;
- total += (sub.addresses ?? []).length + (sub.notReadyAddresses ?? []).length;
- }
- m[`${itemsOnPage[i].namespace}/${itemsOnPage[i].name}`] = total > 0 ? `${ready}/${total}` : '—';
- }
- });
- return m;
- }, [endpointQueries, itemsOnPage]);
 
  useEffect(() => {
  if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
@@ -608,6 +607,7 @@ spec:
  />
 
  {/* Stats Cards */}
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-6 gap-4">
  <ListPageStatCard size="sm" label="Total Services" value={stats.total} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
  <ListPageStatCard size="sm" label="ClusterIP" value={stats.clusterIP} valueClassName="text-blue-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP')} onClick={() => setColumnFilter('type', new Set(['ClusterIP']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
@@ -847,7 +847,7 @@ spec:
  <span className="font-mono text-xs truncate block">{svc.ports}</span>
  </ResizableTableCell>
  <ResizableTableCell columnId="endpoints">
- <span className="text-muted-foreground">{endpointsMap[`${svc.namespace}/${svc.name}`] ?? svc.endpoints}</span>
+ <span className="text-muted-foreground">{svc.endpoints}</span>
  </ResizableTableCell>
  <ResizableTableCell columnId="selector">
  <span className="font-mono text-xs truncate block" title={svc.selector}>{svc.selector}</span>
@@ -944,7 +944,7 @@ spec:
  <ResizableTableCell columnId="clusterIP"><span className="font-mono text-sm truncate block">{svc.clusterIP}</span></ResizableTableCell>
  <ResizableTableCell columnId="externalIP"><span className={cn('font-mono text-sm truncate block', svc.externalIP === '<pending>' && 'text-amber-600')}>{svc.externalIP}</span></ResizableTableCell>
  <ResizableTableCell columnId="ports"><span className="font-mono text-xs truncate block">{svc.ports}</span></ResizableTableCell>
- <ResizableTableCell columnId="endpoints"><span className="text-muted-foreground">{endpointsMap[`${svc.namespace}/${svc.name}`] ?? svc.endpoints}</span></ResizableTableCell>
+ <ResizableTableCell columnId="endpoints"><span className="text-muted-foreground">{svc.endpoints}</span></ResizableTableCell>
  <ResizableTableCell columnId="selector"><span className="font-mono text-xs truncate block" title={svc.selector}>{svc.selector}</span></ResizableTableCell>
  <ResizableTableCell columnId="sessionAffinity"><Badge variant="secondary" className="font-normal">{svc.sessionAffinity}</Badge></ResizableTableCell>
  <ResizableTableCell columnId="trafficPolicy"><Badge variant="secondary" className="font-normal">{svc.trafficPolicy}</Badge></ResizableTableCell>

@@ -50,6 +50,7 @@ import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
@@ -182,6 +183,7 @@ export default function PersistentVolumeClaims() {
  // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
  // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
  const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
+ const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -591,6 +593,7 @@ export default function PersistentVolumeClaims() {
  }
  />
 
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className={cn('grid grid-cols-2 sm:grid-cols-5 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total PVCs" value={stats.total} icon={Database} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="Bound" value={stats.bound} icon={Database} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Bound')} onClick={() => setColumnFilter('status', new Set(['Bound']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Bound') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />

@@ -4,6 +4,7 @@ import { useNamespacesFromCluster } from '@/hooks/useNamespacesFromCluster';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PageLayout } from '@/components/layout/PageLayout';
 import {
@@ -318,6 +319,7 @@ export default function Pods() {
    staleTime: 30_000,
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
+ const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
  const {
    data: serverItems,
    isLoading: serverIsLoading,
@@ -989,6 +991,7 @@ export default function Pods() {
  />
 
  {/* Stats Cards — quick filters for Status column */}
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
  <ListPageStatCard
  label="Total Pods"

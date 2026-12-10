@@ -1656,3 +1656,24 @@ at the next upstream release of the relevant tool.
 
 - **Card matrix audit (2026-12-10): every stat card on every list page, clicked from a clean load, compared with the table footer, visible rows and kubectl.** First run 42/54 consistent. Root causes fixed: Pods filtered by raw `status.phase` on the server while the cards counted the derived status (card "Pending 4" vs footer 7 — ErrImagePull pods are phase Pending); only 4 of 12 derived statuses belonged to any card (CrashLoop/ImagePull/OOM pods were in none) — now one shared `POD_CARD_STATUSES` grouping so cards always sum to the total; ConfigMaps/Secrets/PVCs drew rows from a server page while cards counted a separate full list (clicks filtered the wrong set) — now full-set client mode like the other pages. After fixes: 54/54, Pods cards 30+12+4+6 = 52 = kubectl. Harness: fixtures in a throwaway namespace + Playwright (see session notes; not committed).
   Still open: ConfigMaps issues ~100 per-item consumer requests per visit for the per-row In-use badge (should become one backend call); lists >= 5,000 items stay page-local; Services "Unhealthy Endpoints" is a hardcoded 0; DaemonSets cards (Fully/Partially) do not sum to Total when a DaemonSet has 0 ready pods.
+
+## 2026-12-10 — List-page follow-ups: per-row request fan-outs, dead/lying cards, large lists (FIXED, except where noted)
+
+Found by clicking every stat card on every list page against a kind cluster and `kubectl` ground truth
+(Playwright matrix: click card -> compare card number, table total, visible rows).
+
+| Finding | Root cause | Fix |
+|---|---|---|
+| ConfigMaps made ~100 `/consumers` requests per visit | per-row `useQueries` fan-out (first 100 only) | `GET .../configmaps/stats` now returns `usedBy` ("ns/name" -> pod count); page makes 0 per-row calls (measured: 0 with 136 ConfigMaps) |
+| Services "Unhealthy Endpoints" hardcoded 0; Endpoints column = 1 request per row | stats `unhealthyEndpoints: 0`; per-row `useQueries` | new `GET .../services/stats` (one cache pass over Services+Endpoints): per-service ready/total + unhealthy list. Unhealthy = has selector, not ExternalName, and 0 ready or any not-ready address |
+| DaemonSets Fully+Partial != Total; DS with 0 ready in no card; Node Coverage averaged all items over the filtered count | card predicates differed from the filter they apply (`available===desired` vs status) | cards now count exactly what their click filters; added "Not Ready" card; "Updating" card made clickable via `isUpdating` filter column |
+| NetworkPolicies Ingress/Egress cards 2 vs 1 row | card counts policies *applying to* Ingress (incl. "Both"), filter matched exact `policyTypes` value | dedicated `hasIngress`/`hasEgress` filter columns using the same predicate as the count |
+| Dead cards: no onClick or `onClick={() => {}}` (APIServices, Leases, ControllerRevisions, DeviceClasses, PodTemplates, RoleBindings, ServiceAccounts, VPA, NetworkPolicies Default Deny, CronJobs) | never wired | wired to hidden filter columns; Leases "Held" now excludes expired (same rule as the leaseState column) |
+| CronJobs "Overdue" always 0, "Success Rate (7d)" always "-", "On Schedule" really "has ever run" | hardcoded placeholders | removed the two placeholder cards; renamed to "Has Run" and made it filter |
+| Events "Resources Affected" click only cleared filters | metric (distinct objects), not a row subset | plain non-clickable metric |
+| Lists >= 5000 items: cards/filters cover only loaded rows | browser holds at most FULL_LIST_LIMIT rows | **Disclosed, not solved**: `TruncatedListNotice` banner on all 12 full-set pages. Exact counts at that scale need per-kind server-side facet counts (derived pod status lives in TS) — open follow-up |
+
+Intentionally still non-clickable (metrics, not row subsets): DaemonSets Node Coverage, Jobs Completion Rate,
+StatefulSets PVC Bound, LimitRanges Namespaces Covered, NetworkPolicies Unprotected Pods, IngressClasses Controllers,
+PodTemplates Namespaces, ResourceSlices By Driver/Nodes/Pools.
+Not audited live (no fixtures / CRD-backed): VPA, DeviceClasses, ResourceSlices, VolumeSnapshots*, BGP/IPAddressPools.

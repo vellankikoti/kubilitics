@@ -220,6 +220,9 @@ export default function NetworkPolicies() {
  { columnId: 'podSelector', getValue: (np) => np.podSelector, sortable: true, filterable: false },
  { columnId: 'affectedPods', getValue: (np) => np.affectedPods, sortable: true, filterable: false },
  { columnId: 'policyTypes', getValue: policyTypeValue, sortable: true, filterable: true },
+ { columnId: 'hasIngress', getValue: (np) => (np.ingressRules > 0 || np.policyTypes.includes('Ingress') ? 'Yes' : 'No'), sortable: false, filterable: true },
+ { columnId: 'hasEgress', getValue: (np) => (np.egressRules > 0 || np.policyTypes.includes('Egress') ? 'Yes' : 'No'), sortable: false, filterable: true },
+ { columnId: 'isDefaultDeny', getValue: (np) => (((np.policyTypes.includes('Ingress') && np.ingressRules === 0) || (np.policyTypes.includes('Egress') && np.egressRules === 0)) ? 'Yes' : 'No'), sortable: false, filterable: true },
  { columnId: 'ingressRules', getValue: (np) => np.ingressRules, sortable: true, filterable: false },
  { columnId: 'egressRules', getValue: (np) => np.egressRules, sortable: true, filterable: false },
  { columnId: 'allowedSources', getValue: (np) => np.allowedSources, sortable: true, filterable: false },
@@ -398,9 +401,9 @@ spec:
  {/* Stats Cards - Design 3.6: Total, Ingress Rules, Egress Rules, Default Deny, Unprotected Pods */}
  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
  <ListPageStatCard size="sm" label="Total Policies" value={stats.total} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard size="sm" label="Ingress Rules" value={stats.withIngress} valueClassName="text-blue-600" icon={ArrowDownToLine} iconColor="text-blue-600" selected={columnFilters.policyTypes?.size === 1 && columnFilters.policyTypes.has('Ingress')} onClick={() => setColumnFilter('policyTypes', new Set(['Ingress']))} className={cn(columnFilters.policyTypes?.size === 1 && columnFilters.policyTypes.has('Ingress') && 'ring-2 ring-blue-600')} isLoading={isLoading} />
- <ListPageStatCard size="sm" label="Egress Rules" value={stats.withEgress} valueClassName="text-orange-600" icon={ArrowUpFromLine} iconColor="text-orange-600" selected={columnFilters.policyTypes?.size === 1 && columnFilters.policyTypes.has('Egress')} onClick={() => setColumnFilter('policyTypes', new Set(['Egress']))} className={cn(columnFilters.policyTypes?.size === 1 && columnFilters.policyTypes.has('Egress') && 'ring-2 ring-orange-600')} isLoading={isLoading} />
- <ListPageStatCard size="sm" label="Default Deny" value={stats.defaultDeny} valueClassName="text-purple-600" isLoading={isLoading} />
+ <ListPageStatCard size="sm" label="Ingress Rules" value={stats.withIngress} valueClassName="text-blue-600" icon={ArrowDownToLine} iconColor="text-blue-600" selected={columnFilters.hasIngress?.size === 1 && columnFilters.hasIngress.has('Yes')} onClick={() => setColumnFilter('hasIngress', new Set(['Yes']))} className={cn(columnFilters.hasIngress?.size === 1 && columnFilters.hasIngress.has('Yes') && 'ring-2 ring-blue-600')} isLoading={isLoading} />
+ <ListPageStatCard size="sm" label="Egress Rules" value={stats.withEgress} valueClassName="text-orange-600" icon={ArrowUpFromLine} iconColor="text-orange-600" selected={columnFilters.hasEgress?.size === 1 && columnFilters.hasEgress.has('Yes')} onClick={() => setColumnFilter('hasEgress', new Set(['Yes']))} className={cn(columnFilters.hasEgress?.size === 1 && columnFilters.hasEgress.has('Yes') && 'ring-2 ring-orange-600')} isLoading={isLoading} />
+ <ListPageStatCard size="sm" label="Default Deny" selected={columnFilters.isDefaultDeny?.size === 1 && columnFilters.isDefaultDeny.has('Yes')} onClick={() => setColumnFilter('isDefaultDeny', columnFilters.isDefaultDeny?.size === 1 && columnFilters.isDefaultDeny.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.isDefaultDeny?.size === 1 && columnFilters.isDefaultDeny.has('Yes') && 'ring-2 ring-primary')} value={stats.defaultDeny} valueClassName="text-purple-600" isLoading={isLoading} />
  <ListPageStatCard size="sm" label="Unprotected Pods" value={stats.unprotectedPods} valueClassName="text-amber-600" isLoading={isLoading} />
  </div>
 

@@ -76,6 +76,11 @@ type ConfigMapStats struct {
 	Immutable  int `json:"immutable"`
 	InUse      int `json:"inUse"`
 	Unused     int `json:"unused"`
+	// UsedBy maps "namespace/name" -> number of pods referencing that
+	// ConfigMap (volume, envFrom or env valueFrom). Only ConfigMaps that
+	// exist and are referenced appear. It replaces one /consumers request
+	// per row on the list page.
+	UsedBy map[string]int `json:"usedBy"`
 }
 
 const largeConfigMapOrSecretBytes = 1024 * 1024 // 1MB, matches the frontend's existing "Large" threshold
@@ -156,14 +161,18 @@ func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	referenced := make(map[string]bool)
+	referenced := make(map[string]int)
 	for i := range pods {
+		seen := make(map[string]bool)
 		for _, key := range referencedConfigMapKeys(&pods[i]) {
-			referenced[key] = true
+			if !seen[key] { // one pod counts once however many ways it references the map
+				seen[key] = true
+				referenced[key]++
+			}
 		}
 	}
 
-	stats := ConfigMapStats{Total: len(configMaps)}
+	stats := ConfigMapStats{Total: len(configMaps), UsedBy: map[string]int{}}
 	for i := range configMaps {
 		cm := &configMaps[i]
 		if configMapByteSize(cm) > largeConfigMapOrSecretBytes {
@@ -175,8 +184,9 @@ func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
 		if cm.Immutable != nil && *cm.Immutable {
 			stats.Immutable++
 		}
-		if referenced[cm.Namespace+"/"+cm.Name] {
+		if n := referenced[cm.Namespace+"/"+cm.Name]; n > 0 {
 			stats.InUse++
+			stats.UsedBy[cm.Namespace+"/"+cm.Name] = n
 		}
 	}
 	stats.Unused = stats.Total - stats.InUse
@@ -288,4 +298,87 @@ func (h *Handler) GetPVCStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respondJSON(w, http.StatusOK, stats)
+}
+
+// ServiceEndpointStat is one service's ready/total endpoint addresses.
+type ServiceEndpointStat struct {
+	Ready int `json:"ready"`
+	Total int `json:"total"`
+}
+
+// ServiceStats is the response for GET .../resources/services/stats.
+type ServiceStats struct {
+	// Endpoints maps "namespace/name" -> ready/total addresses, for every
+	// service that has an Endpoints object. Replaces one /endpoints request
+	// per row on the Services list.
+	Endpoints map[string]ServiceEndpointStat `json:"endpoints"`
+	// Unhealthy lists "namespace/name" of services that should be backed by
+	// pods (they have a selector, are not ExternalName) but have no ready
+	// address, or have at least one not-ready address.
+	Unhealthy []string `json:"unhealthy"`
+}
+
+// GetServiceStats handles GET /clusters/{clusterId}/resources/services/stats
+// in a single cache pass over Services and Endpoints.
+func (h *Handler) GetServiceStats(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	im := h.clusterService.GetInformerManager(clusterID)
+	services, okS := k8s.ListTypedFromCache[corev1.Service](im, "services", "", metav1.ListOptions{})
+	eps, okE := k8s.ListTypedFromCache[corev1.Endpoints](im, "endpoints", "", metav1.ListOptions{})
+	if !okS || !okE {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
+			return
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		if !okS {
+			list, err := client.Clientset.CoreV1().Services("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			services = list.Items
+		}
+		if !okE {
+			list, err := client.Clientset.CoreV1().Endpoints("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			eps = list.Items
+		}
+	}
+	respondJSON(w, http.StatusOK, buildServiceStats(services, eps))
+}
+
+func buildServiceStats(services []corev1.Service, eps []corev1.Endpoints) ServiceStats {
+	out := ServiceStats{Endpoints: make(map[string]ServiceEndpointStat, len(eps)), Unhealthy: []string{}}
+	for i := range eps {
+		ready, notReady := 0, 0
+		for _, sub := range eps[i].Subsets {
+			ready += len(sub.Addresses)
+			notReady += len(sub.NotReadyAddresses)
+		}
+		out.Endpoints[eps[i].Namespace+"/"+eps[i].Name] = ServiceEndpointStat{Ready: ready, Total: ready + notReady}
+	}
+	for i := range services {
+		svc := &services[i]
+		if svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Selector) == 0 {
+			continue // not pod-backed: no endpoints are expected
+		}
+		key := svc.Namespace + "/" + svc.Name
+		st := out.Endpoints[key] // zero value when no Endpoints object exists
+		if st.Ready == 0 || st.Total > st.Ready {
+			out.Unhealthy = append(out.Unhealthy, key)
+		}
+	}
+	return out
 }

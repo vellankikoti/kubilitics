@@ -127,6 +127,7 @@ export default function PodTemplates() {
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: false },
  { columnId: 'namespace', getValue: (i) => i.namespace, sortable: true, filterable: true },
  { columnId: 'labels', getValue: (i) => i.labels, sortable: true, filterable: false },
+ { columnId: 'hasLabels', getValue: (i) => (i.labelCount > 0 ? 'Yes' : 'No'), sortable: false, filterable: true },
  {
    columnId: 'age',
    getValue: (i) => i.age,
@@ -296,8 +297,8 @@ template:
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-3 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total" value={stats.total} icon={Layers} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Namespaces" value={stats.namespaces} icon={Layers} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
- <ListPageStatCard label="With Labels" value={stats.withLabels} icon={Layers} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
+ <ListPageStatCard label="Namespaces" value={stats.namespaces} icon={Layers} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="With Labels" selected={columnFilters.hasLabels?.size === 1 && columnFilters.hasLabels.has('Yes')} onClick={() => setColumnFilter('hasLabels', columnFilters.hasLabels?.size === 1 && columnFilters.hasLabels.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasLabels?.size === 1 && columnFilters.hasLabels.has('Yes') && 'ring-2 ring-primary')} value={stats.withLabels} icon={Layers} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

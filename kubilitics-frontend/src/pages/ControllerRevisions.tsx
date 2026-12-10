@@ -136,6 +136,7 @@ export default function ControllerRevisions() {
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: false },
  { columnId: 'namespace', getValue: (i) => i.namespace, sortable: true, filterable: true },
  { columnId: 'owner', getValue: (i) => `${i.ownerKind}/${i.ownerName}`, sortable: true, filterable: true },
+ { columnId: 'ownerKind', getValue: (i) => i.ownerKind, sortable: false, filterable: true },
  { columnId: 'revision', getValue: (i) => String(i.revision), sortable: true, filterable: false },
  {
    columnId: 'age',
@@ -298,8 +299,8 @@ export default function ControllerRevisions() {
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-3 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total" value={stats.total} icon={History} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="StatefulSets" value={stats.statefulSets} icon={History} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
- <ListPageStatCard label="DaemonSets" value={stats.daemonSets} icon={History} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
+ <ListPageStatCard label="StatefulSets" selected={columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('StatefulSet')} onClick={() => setColumnFilter('ownerKind', columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('StatefulSet') ? null : new Set(['StatefulSet']))} className={cn(columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('StatefulSet') && 'ring-2 ring-primary')} value={stats.statefulSets} icon={History} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="DaemonSets" selected={columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('DaemonSet')} onClick={() => setColumnFilter('ownerKind', columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('DaemonSet') ? null : new Set(['DaemonSet']))} className={cn(columnFilters.ownerKind?.size === 1 && columnFilters.ownerKind.has('DaemonSet') && 'ring-2 ring-primary')} value={stats.daemonSets} icon={History} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

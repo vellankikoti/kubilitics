@@ -678,6 +678,7 @@ func SetupRoutes(router *mux.Router, h *Handler) {
 	router.Handle("/clusters/{clusterId}/resources/serviceaccounts/token-counts", h.wrapWithRBAC(h.GetServiceAccountTokenCounts, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/pods/counts-by-node", h.wrapWithRBAC(h.GetPodCountsByNode, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/configmaps/stats", h.wrapWithRBAC(h.GetConfigMapStats, auth.RoleViewer)).Methods("GET")
+	router.Handle("/clusters/{clusterId}/resources/services/stats", h.wrapWithRBAC(h.GetServiceStats, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/secrets/stats", h.wrapWithRBAC(h.GetSecretStats, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/persistentvolumeclaims/stats", h.wrapWithRBAC(h.GetPVCStats, auth.RoleViewer)).Methods("GET")
 	router.Handle("/clusters/{clusterId}/resources/{kind}/{namespace}/{name}", h.wrapWithRBAC(h.GetResource, auth.RoleViewer)).Methods("GET")

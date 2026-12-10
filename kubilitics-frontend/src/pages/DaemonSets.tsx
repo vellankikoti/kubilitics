@@ -23,6 +23,7 @@ import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, t
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useWorkloadMetricsMap } from '@/hooks/useWorkloadMetricsMap';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
@@ -57,6 +58,7 @@ interface DaemonSet {
  name: string;
  namespace: string;
  status: 'Healthy' | 'Progressing' | 'Degraded';
+ isUpdating: 'Yes' | 'No';
  desired: number;
  current: number;
  ready: number;
@@ -129,6 +131,7 @@ function transformResource(resource: DaemonSetResource): DaemonSet {
  name: resource.metadata?.name,
  namespace: resource.metadata?.namespace || 'default',
  status: dsStatus,
+ isUpdating: desired > 0 && updated < desired ? 'Yes' : 'No',
  desired,
  current: status.currentNumberScheduled || 0,
  ready,
@@ -182,6 +185,7 @@ export default function DaemonSets() {
    staleTime: 30_000,
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
+ const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -238,10 +242,13 @@ export default function DaemonSets() {
  }, [serverMode, items, searchQuery, selectedNamespaces]);
 
  const stats = useMemo(() => {
- const fullyDeployed = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.available === i.desired).length;
- const partiallyDeployed = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.ready > 0 && i.ready < i.desired).length;
- const updating = itemsAfterSearchAndNs.filter(i => i.desired > 0 && i.updated < i.desired).length;
- const nodeCoverageAvg = itemsAfterSearchAndNs.length > 0 ? Math.round(items.reduce((s, i) => s + i.nodeCoveragePct, 0) / itemsAfterSearchAndNs.length) : 0;
+ // Every card counts exactly what its click filters (status / isUpdating),
+ // so Fully + Partially + Not Ready always add up to Total.
+ const fullyDeployed = itemsAfterSearchAndNs.filter(i => i.status === 'Healthy').length;
+ const partiallyDeployed = itemsAfterSearchAndNs.filter(i => i.status === 'Progressing').length;
+ const notReady = itemsAfterSearchAndNs.filter(i => i.status === 'Degraded').length;
+ const updating = itemsAfterSearchAndNs.filter(i => i.isUpdating === 'Yes').length;
+ const nodeCoverageAvg = itemsAfterSearchAndNs.length > 0 ? Math.round(itemsAfterSearchAndNs.reduce((s, i) => s + i.nodeCoveragePct, 0) / itemsAfterSearchAndNs.length) : 0;
  return {
  total: serverMode ? serverTotal : itemsAfterSearchAndNs.length,
  healthy: itemsAfterSearchAndNs.filter(i => i.status === 'Healthy').length,
@@ -249,6 +256,7 @@ export default function DaemonSets() {
  degraded: itemsAfterSearchAndNs.filter(i => i.status === 'Degraded').length,
  fullyDeployed,
  partiallyDeployed,
+ notReady,
  updating,
  nodeCoverageAvg,
  };
@@ -258,6 +266,7 @@ export default function DaemonSets() {
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: true },
  { columnId: 'namespace', getValue: (i) => i.namespace, sortable: true, filterable: true },
  { columnId: 'status', getValue: (i) => i.status, sortable: true, filterable: true },
+ { columnId: 'isUpdating', getValue: (i) => i.isUpdating, sortable: false, filterable: true },
  { columnId: 'desired', getValue: (i) => i.desired, sortable: true, filterable: false },
  { columnId: 'current', getValue: (i) => i.current, sortable: true, filterable: false },
  { columnId: 'ready', getValue: (i) => i.ready, sortable: true, filterable: false },
@@ -499,11 +508,13 @@ spec:
  ) : undefined}
  />
 
- <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => setColumnFilter('status', new Set(['Progressing']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" isLoading={isLoading || statsPending} />
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
+ <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+ <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size && !columnFilters.isUpdating?.size} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', null); }} className={cn(!columnFilters.status?.size && !columnFilters.isUpdating?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Healthy'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Progressing'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Not Ready" value={stats.notReady} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Degraded'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" selected={columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes')} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', new Set(['Yes'])); }} className={cn(columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes') && 'ring-2 ring-purple-500')} isLoading={isLoading || statsPending} />
  <ListPageStatCard label="Node Coverage" value={stats.nodeCoverageAvg + '%'} icon={Gauge} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} />
  </div>
 

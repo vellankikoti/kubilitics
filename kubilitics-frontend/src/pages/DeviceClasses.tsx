@@ -121,6 +121,8 @@ export default function DeviceClasses() {
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: false },
  { columnId: 'selectors', getValue: (i) => i.selectors, sortable: true, filterable: true },
  { columnId: 'config', getValue: (i) => i.config, sortable: true, filterable: true },
+ { columnId: 'hasSelectors', getValue: (i) => (i.selectors !== '—' ? 'Yes' : 'No'), sortable: false, filterable: true },
+ { columnId: 'hasConfig', getValue: (i) => (i.config !== '—' ? 'Yes' : 'No'), sortable: false, filterable: true },
  {
    columnId: 'age',
    getValue: (i) => i.age,
@@ -271,8 +273,8 @@ export default function DeviceClasses() {
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-4 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total" value={stats.total} icon={Cpu} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="With Selectors" value={stats.withSelectors} icon={Cpu} iconColor="text-muted-foreground" selected={false} isLoading={isLoading} />
- <ListPageStatCard label="With Config" value={stats.withConfig} icon={Cpu} iconColor="text-muted-foreground" selected={false} isLoading={isLoading} />
+ <ListPageStatCard label="With Selectors" selected={columnFilters.hasSelectors?.size === 1 && columnFilters.hasSelectors.has('Yes')} onClick={() => setColumnFilter('hasSelectors', columnFilters.hasSelectors?.size === 1 && columnFilters.hasSelectors.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasSelectors?.size === 1 && columnFilters.hasSelectors.has('Yes') && 'ring-2 ring-primary')} value={stats.withSelectors} icon={Cpu} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="With Config" selected={columnFilters.hasConfig?.size === 1 && columnFilters.hasConfig.has('Yes')} onClick={() => setColumnFilter('hasConfig', columnFilters.hasConfig?.size === 1 && columnFilters.hasConfig.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasConfig?.size === 1 && columnFilters.hasConfig.has('Yes') && 'ring-2 ring-primary')} value={stats.withConfig} icon={Cpu} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

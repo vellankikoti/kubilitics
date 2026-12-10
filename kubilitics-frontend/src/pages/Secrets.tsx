@@ -48,6 +48,7 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { SecretIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -222,6 +223,7 @@ export default function Secrets() {
  // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
  // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
  const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
+ const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -593,6 +595,7 @@ data: {}
  }
  />
 
+ {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className={cn('grid grid-cols-2 sm:grid-cols-5 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total" value={stats.total} icon={KeyRound} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="Opaque" value={stats.opaque} icon={KeyRound} iconColor="text-muted-foreground" selected={columnFilters.type?.size === 1 && columnFilters.type.has('Opaque')} onClick={() => setColumnFilter('type', new Set(['Opaque']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('Opaque') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} />

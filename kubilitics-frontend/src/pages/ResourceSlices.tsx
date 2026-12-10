@@ -285,9 +285,9 @@ export default function ResourceSlices() {
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-4 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard label="Total" value={stats.total} icon={Cpu} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="By Driver" value={stats.drivers} icon={Cpu} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
- <ListPageStatCard label="Nodes" value={stats.nodes} icon={Cpu} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
- <ListPageStatCard label="Pools" value={stats.pools} icon={Cpu} iconColor="text-muted-foreground" selected={false} onClick={() => { }} isLoading={isLoading} />
+ <ListPageStatCard label="By Driver" value={stats.drivers} icon={Cpu} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="Nodes" value={stats.nodes} icon={Cpu} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="Pools" value={stats.pools} icon={Cpu} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  <BulkActionBar
