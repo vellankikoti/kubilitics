@@ -2,6 +2,7 @@
  * Shared fetch wrapper, circuit breaker, and request infrastructure.
  * All domain API modules import backendRequest/backendRequestText from here.
  */
+import { normalizeResponse } from '@/lib/normalizeResponse';
 import { useAuthStore } from '@/stores/authStore';
 import { useKubeconfigStore } from '@/stores/kubeconfigSourceStore';
 import { isTauri } from '@/lib/tauri';
@@ -347,8 +348,9 @@ export async function backendRequest<T>(
     return undefined as T;
   }
 
+  let parsed: unknown;
   try {
-    return JSON.parse(body) as T;
+    parsed = JSON.parse(body);
   } catch {
     throw new BackendApiError(
       `Invalid JSON response: ${body.slice(0, 200)}`,
@@ -357,6 +359,7 @@ export async function backendRequest<T>(
       requestId
     );
   }
+  return normalizeResponse(parsed) as T;
 }
 
 /**

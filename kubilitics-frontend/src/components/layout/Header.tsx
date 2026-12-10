@@ -6,6 +6,7 @@
  * - Search resources: always-visible trigger in header (core feature)
  * - All controls sized for clarity; labels visible; Notifications and Profile are real controls
  */
+import { clearClusterScopedQueries } from '@/lib/clusterSwitch';
 import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -190,8 +191,7 @@ export function Header() {
       // Clear ALL cached data from the previous cluster to prevent stale data flash.
       // Previously only cleared specific query keys, missing clusterOverview, metrics,
       // topology, health, etc. — causing the dashboard to briefly show old cluster data.
-      queryClient.removeQueries({ queryKey: ['k8s'] });
-      queryClient.removeQueries({ queryKey: ['backend'] });
+      clearClusterScopedQueries(queryClient);
       navigate('/dashboard');
     }
   }, [currentClusterId, activeCluster?.id, isDemo, queryClient, navigate]);

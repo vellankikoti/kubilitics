@@ -141,19 +141,19 @@ describe('useElkLayout', () => {
     );
     rerender({ topology: topoV2 });
 
-    await waitFor(() => expect(result.current.nodes.length).toBe(3));
+    // Shape changes after the first layout are debounced (FE-3, ~1.5s).
+    await waitFor(() => expect(result.current.nodes.length).toBe(3), { timeout: 4000 });
   });
 
-  it('terminates a superseded worker request instead of letting it run to completion (real cancellation)', async () => {
+  it('does NOT kill an in-flight layout when newer data arrives; coalesces into one rerun (FE-3)', async () => {
+    createWorkerMock.mockClear();
     const topoV1 = makeTopology([node('a'), node('b')], [edge('e1', 'a', 'b')]);
-    const { rerender } = renderHook(
+    const { result, rerender } = renderHook(
       ({ topology }: { topology: TopologyResponse }) => useElkLayout(topology, 'namespace'),
       { initialProps: { topology: topoV1 } },
     );
 
-    // Don't await the first layout settling — immediately supersede it with
-    // a different shape while the first request is still "in flight"
-    // (its queueMicrotask response hasn't fired yet).
+    // Supersede while the first request is still in flight.
     const firstWorker = lastWorker!;
     const topoV2 = makeTopology(
       [node('a'), node('b'), node('c')],
@@ -161,9 +161,14 @@ describe('useElkLayout', () => {
     );
     rerender({ topology: topoV2 });
 
-    expect(firstWorker.terminate).toHaveBeenCalledTimes(1);
-    // A fresh worker must have been created for the new request.
-    expect(createWorkerMock).toHaveBeenCalledTimes(2);
+    // The running layout must be left alone: killing it on every update meant
+    // a busy cluster's layout never completed and the graph never settled.
+    expect(firstWorker.terminate).not.toHaveBeenCalled();
+    expect(createWorkerMock).toHaveBeenCalledTimes(1);
+
+    // The first layout completes, then exactly one rerun picks up the latest data.
+    await waitFor(() => expect(result.current.nodes.length).toBe(3), { timeout: 4000 });
+    expect(firstWorker.terminate).not.toHaveBeenCalled();
   });
 
   it('terminates and falls back to category grid if the worker never responds (hard timeout safety net)', async () => {

@@ -222,6 +222,8 @@ func (c *Client) handleMessage(message []byte) {
 		}
 		c.clustersMu.Unlock()
 		log.Printf("ws client %s: subscribed to clusters: %v", c.id, msg.Clusters)
+		// REL-4: subscribing starts (or keeps alive) the cluster's informers.
+		c.hub.activateAsync(msg.Clusters)
 	case "unsubscribe":
 		c.clustersMu.Lock()
 		c.clustersSubs = nil

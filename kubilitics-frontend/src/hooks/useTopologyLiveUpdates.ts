@@ -6,17 +6,25 @@
  * NOTE: Resource changes are silently applied — no toast per event. Showing a toast
  * for every pod/deployment change would flood the UI in any real cluster.
  */
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useBackendWebSocket } from './useBackendWebSocket';
+import { throttleLeadingTrailing } from '@/lib/throttle';
 
 export interface UseTopologyLiveUpdatesOptions {
   clusterId: string | null | undefined;
   enabled?: boolean;
 }
 
-/** Batch invalidation window (ms) to avoid rapid-fire refetches. */
-const INVALIDATION_DEBOUNCE_MS = 500;
+/**
+ * Minimum gap between topology refetches. A topology build is expensive (up to
+ * 35s on large clusters), and every refetch can trigger a full graph relayout,
+ * so live updates are throttled hard rather than debounced (FE-1).
+ */
+const TOPOLOGY_REFRESH_INTERVAL_MS = 8000;
+
+/** Kinds whose churn never changes the graph shape on its own. */
+const TOPOLOGY_NEUTRAL_KINDS = new Set(['Event', 'Endpoints', 'Lease']);
 
 /**
  * Subscribes to backend WebSocket; on resource_update or topology_update
@@ -27,7 +35,14 @@ export function useTopologyLiveUpdates({
   enabled = true,
 }: UseTopologyLiveUpdatesOptions) {
   const queryClient = useQueryClient();
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refresh = useMemo(
+    () =>
+      throttleLeadingTrailing(() => {
+        if (clusterId) queryClient.invalidateQueries({ queryKey: ['topology', clusterId] });
+      }, TOPOLOGY_REFRESH_INTERVAL_MS),
+    [clusterId, queryClient]
+  );
+  useEffect(() => () => refresh.cancel(), [refresh]);
 
   const onMessage = useCallback(
     (data: { type?: string; event?: string; resource?: Record<string, unknown> }) => {
@@ -35,15 +50,12 @@ export function useTopologyLiveUpdates({
       const type = data.type;
 
       if (type === 'resource_update' || type === 'topology_update') {
-        // Debounce: batch rapid events into a single invalidation
-        if (debounceRef.current) clearTimeout(debounceRef.current);
-        debounceRef.current = setTimeout(() => {
-          debounceRef.current = null;
-          queryClient.invalidateQueries({ queryKey: ['topology', clusterId] });
-        }, INVALIDATION_DEBOUNCE_MS);
+        const kind = type === 'resource_update' ? (data.resource?.type as string | undefined) : undefined;
+        if (kind && TOPOLOGY_NEUTRAL_KINDS.has(kind)) return;
+        refresh();
       }
     },
-    [clusterId, queryClient]
+    [clusterId, refresh]
   );
 
   useBackendWebSocket({

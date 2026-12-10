@@ -107,8 +107,9 @@ export function useResourceLiveUpdates({
         const pending = pendingInvalidations.current;
         if (pending.size === 0) return;
 
-        // Invalidate topology once (not per-event)
-        queryClient.invalidateQueries({ queryKey: ['topology', clusterId] });
+        // NOTE (FE-1): topology is deliberately NOT invalidated here. This
+        // flush runs on every 200ms burst of any pod event; topology refetches
+        // are throttled separately in useTopologyLiveUpdates.
 
         // Invalidate each unique resource type
         for (const normalizedKind of pending) {
@@ -136,14 +137,16 @@ export function useResourceLiveUpdates({
             const type = data.type as string | undefined;
 
             if (type === 'resource_update') {
-                const resource = data.resource;
+                const resource = data.resource as
+                    | { type?: string; uid?: string; action?: string; event_type?: string; data?: { uid?: string }; metadata?: { uid?: string } }
+                    | undefined;
 
                 if (resource && resource.type) {
                     const normalizedKind = normalizeKind(resource.type);
                     pendingInvalidations.current.add(normalizedKind);
 
                     // PERF Area 6: Track per-UID animation if the event includes object details
-                    const uid = resource.uid || resource.metadata?.uid;
+                    const uid = resource.uid || resource.data?.uid || resource.metadata?.uid;
                     const eventAction: string | undefined = resource.action || resource.event_type;
                     if (uid && eventAction) {
                         const animType: RowAnimationType =
@@ -157,16 +160,26 @@ export function useResourceLiveUpdates({
                 if (!flushTimer.current) {
                     flushTimer.current = setTimeout(flushInvalidations, 200);
                 }
-            } else if (type === 'topology_update') {
-                queryClient.invalidateQueries({ queryKey: ['topology', clusterId] });
             }
+            // topology_update is handled (throttled) by useTopologyLiveUpdates.
         },
         [clusterId, queryClient, flushInvalidations]
     );
 
+    // FE-4: after a reconnect, events from the outage are lost — refetch every
+    // backend resource list for this cluster so stale statuses (pods stuck
+    // "Creating") are reconciled instead of waiting for the next poll.
+    const onReconnect = useCallback(() => {
+        if (!clusterId) return;
+        queryClient.invalidateQueries({
+            predicate: (q) => q.queryKey[0] === 'backend' && q.queryKey[1] === 'resources' && q.queryKey[2] === clusterId,
+        });
+    }, [clusterId, queryClient]);
+
     useBackendWebSocket({
         clusterId: clusterId ?? null,
         onMessage,
+        onReconnect,
         enabled: enabled && !!clusterId,
     });
 }

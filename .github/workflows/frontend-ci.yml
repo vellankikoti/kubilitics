@@ -38,7 +38,18 @@ jobs:
         working-directory: kubilitics-frontend
         run: npm audit --audit-level=critical
 
+      # TEST-1: type errors must not grow. Vite builds do not typecheck, so
+      # before this gate type errors shipped silently. A ratchet (not a hard
+      # zero) because the tree has a known pre-existing backlog; fixing it
+      # lowers .tsc-baseline, never raises it.
+      - name: Typecheck (ratchet)
+        working-directory: kubilitics-frontend
+        run: npm run typecheck:ratchet
+
       - name: Run tests
+        # TEST-2: explicit bash enables pipefail, so a failing vitest run is
+        # no longer masked by `| tee` exiting 0.
+        shell: bash
         run: |
           mkdir -p test_reports/frontend
           cd kubilitics-frontend && npm run test -- --run 2>&1 | tee ../test_reports/frontend/test.log

@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,34 +57,109 @@ func (t rateLimitTier) limitHeader() int {
 }
 
 // apiRateLimiter holds per-IP limiters per tier (BE-FUNC-003).
+type limiterEntry struct {
+	lim  *rate.Limiter
+	seen time.Time
+}
+
 type apiRateLimiter struct {
-	mu      sync.Mutex
-	get     map[string]*rate.Limiter
-	standard map[string]*rate.Limiter
-	exec    map[string]*rate.Limiter
+	mu       sync.Mutex
+	get      map[string]*limiterEntry
+	standard map[string]*limiterEntry
+	exec     map[string]*limiterEntry
+	calls    uint64
 }
 
 var defaultAPIRateLimiter = &apiRateLimiter{
-	get:     make(map[string]*rate.Limiter),
-	standard: make(map[string]*rate.Limiter),
-	exec:    make(map[string]*rate.Limiter),
+	get:      make(map[string]*limiterEntry),
+	standard: make(map[string]*limiterEntry),
+	exec:     make(map[string]*limiterEntry),
+}
+
+// limiterIdleTTL: entries unused this long are dropped (SEC-4). The per-IP
+// maps previously only grew, so a client cycling source addresses leaked memory.
+const limiterIdleTTL = 10 * time.Minute
+
+func (l *apiRateLimiter) sweepLocked(now time.Time) {
+	for _, m := range []map[string]*limiterEntry{l.get, l.standard, l.exec} {
+		for k, e := range m {
+			if now.Sub(e.seen) > limiterIdleTTL {
+				delete(m, k)
+			}
+		}
+	}
+}
+
+// peerIP returns the host part of the TCP peer address.
+func peerIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
+}
+
+// trustedProxyNets are the peers allowed to supply X-Forwarded-For / X-Real-IP
+// (SEC-4). Default: loopback and private ranges, i.e. an in-cluster ingress or
+// a local reverse proxy. Override with KUBILITICS_TRUSTED_PROXIES (comma
+// separated CIDRs; "none" trusts no proxy). Previously the headers were
+// believed from ANY client, so an attacker could rotate a random
+// X-Forwarded-For to dodge every limit, or send "127.0.0.1" to be exempted
+// from rate limiting altogether.
+var trustedProxyNets = parseTrustedProxies(os.Getenv("KUBILITICS_TRUSTED_PROXIES"))
+
+func parseTrustedProxies(env string) []*net.IPNet {
+	env = strings.TrimSpace(env)
+	if strings.EqualFold(env, "none") {
+		return nil
+	}
+	cidrs := []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
+	if env != "" {
+		cidrs = strings.Split(env, ",")
+	}
+	var out []*net.IPNet
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(strings.TrimSpace(c)); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func isTrustedProxy(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range trustedProxyNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func getClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
+	peer := peerIP(r)
+	if isTrustedProxy(peer) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := xff
+			if idx := strings.Index(xff, ","); idx > 0 {
+				first = xff[:idx]
+			}
+			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+				return ip.String()
+			}
 		}
-		return strings.TrimSpace(xff)
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			if ip := net.ParseIP(strings.TrimSpace(xri)); ip != nil {
+				return ip.String()
+			}
+		}
 	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
+	if peer != nil {
+		return peer.String()
 	}
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx >= 0 {
-		addr = addr[:idx]
-	}
-	return addr
+	return r.RemoteAddr
 }
 
 func tierForRequest(r *http.Request) rateLimitTier {
@@ -103,7 +180,7 @@ func tierForRequest(r *http.Request) rateLimitTier {
 
 func (l *apiRateLimiter) getLimiter(ip string, t rateLimitTier) *rate.Limiter {
 	limit, burst := t.limiterConfig()
-	var m map[string]*rate.Limiter
+	var m map[string]*limiterEntry
 	switch t {
 	case tierExec:
 		m = l.exec
@@ -114,12 +191,17 @@ func (l *apiRateLimiter) getLimiter(ip string, t rateLimitTier) *rate.Limiter {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	key := ip
-	if lim, ok := m[key]; ok {
-		return lim
+	now := time.Now()
+	l.calls++
+	if l.calls%512 == 0 {
+		l.sweepLocked(now)
+	}
+	if e, ok := m[ip]; ok {
+		e.seen = now
+		return e.lim
 	}
 	lim := rate.NewLimiter(limit, burst)
-	m[key] = lim
+	m[ip] = &limiterEntry{lim: lim, seen: now}
 	return lim
 }
 

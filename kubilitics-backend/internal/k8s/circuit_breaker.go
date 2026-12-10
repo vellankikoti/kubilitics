@@ -129,6 +129,17 @@ func (cb *CircuitBreaker) Execute(ctx context.Context, fn func() error) error {
 	defer cb.mu.Unlock()
 
 	if err != nil {
+		// REL-5: the caller abandoning the request (navigation, React Query
+		// abort, shutdown) says nothing about cluster health. Counting it
+		// tripped the breaker on healthy clusters. A DeadlineExceeded that
+		// fired on a per-call timeout is still a genuine failure signal;
+		// only caller-driven cancellation is ignored.
+		if errors.Is(err, context.Canceled) && ctx != nil && ctx.Err() != nil {
+			if state == StateHalfOpen && cb.halfOpenCallCount > 0 {
+				cb.halfOpenCallCount-- // hand the probe slot back
+			}
+			return err
+		}
 		// Check if error is retryable (network errors, timeouts, 5xx, 429)
 		if isRetryableError(err) {
 			cb.failureCount++

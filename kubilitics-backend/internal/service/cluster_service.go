@@ -1294,6 +1294,14 @@ func (s *clusterService) ReconnectCluster(ctx context.Context, id string) (*mode
 	return c, nil
 }
 
+// SetInformerHook lets other subsystems (the WebSocket hub) subscribe to every
+// cluster's informer events. It is deliberately not part of the ClusterService
+// interface so existing mocks are unaffected; callers use an interface
+// assertion. Must be set before clusters activate (they activate lazily).
+func (s *clusterService) SetInformerHook(h func(clusterID string, im *k8s.InformerManager)) {
+	s.overviewCache.SetInformerHook(h)
+}
+
 // GetOverview is one of the two choke points (with GetInformerManager) every
 // informer-backed-data consumer goes through — see EnsureActive's doc
 // comment. Triggers lazy activation as a side effect (ignoring the returned

@@ -16,6 +16,9 @@ import { createElkLayoutWorker } from "../workers/createElkLayoutWorker";
 // slow) and falls back to the category grid.
 const LAYOUT_HARD_TIMEOUT_MS = 30_000;
 
+// Trailing debounce for shape changes once a layout is already displayed.
+const RELAYOUT_DEBOUNCE_MS = 1_500;
+
 /**
  * useElkLayout — Topology layout engine.
  *
@@ -67,6 +70,20 @@ export function useElkLayout(
   const lastShapeFingerprintRef = useRef<string | null>(null);
   const lastPositionsRef = useRef<Map<string, { x: number; y: number }> | null>(null);
 
+  // FE-3 stability controls:
+  //  - inFlightRef/rerunRef: never kill a running layout because new data
+  //    arrived. The old behaviour terminated the worker on every superseding
+  //    request, so on a busy cluster (shape changes more often than a layout
+  //    takes) NO layout ever completed and the graph never settled. Now one
+  //    layout runs at a time; arrivals during it set rerunRef and a single
+  //    rerun uses the latest data when it finishes.
+  //  - relayoutTimerRef: a shape change after the first layout is debounced so
+  //    a burst of pod churn produces one reflow, not one per event.
+  const inFlightRef = useRef(false);
+  const rerunRef = useRef(false);
+  const relayoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const computeLayoutRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
+
   const terminateWorker = useCallback((reason: string) => {
     if (workerRef.current) {
       workerRef.current.terminate();
@@ -110,15 +127,28 @@ export function useElkLayout(
 
   useEffect(() => {
     return () => {
+      if (relayoutTimerRef.current) clearTimeout(relayoutTimerRef.current);
       terminateWorker("component unmounted");
     };
   }, [terminateWorker]);
 
   // Main layout computation
-  const computeLayout = useCallback(async () => {
+  const computeLayout = useCallback(async (force = false) => {
     if (!topology?.nodes?.length) {
+      // Empty/cleared topology (e.g. cluster switch): forget old positions so
+      // the next real graph lays out immediately instead of being debounced.
+      lastShapeFingerprintRef.current = null;
+      lastPositionsRef.current = null;
+      rerunRef.current = false;
+      if (relayoutTimerRef.current) { clearTimeout(relayoutTimerRef.current); relayoutTimerRef.current = null; }
       setPositionedNodes([]);
       setLayoutEdges([]);
+      return;
+    }
+
+    // One layout at a time; remember that newer data is waiting.
+    if (inFlightRef.current) {
+      rerunRef.current = true;
       return;
     }
 
@@ -134,16 +164,19 @@ export function useElkLayout(
     const cachedPositions =
       shapeFingerprint === lastShapeFingerprintRef.current ? lastPositionsRef.current : null;
 
-    const gen = ++layoutGenRef.current;
-
-    // A previous request is still in flight — it's about to be superseded.
-    // Terminate its worker now (reclaiming the CPU it was burning) instead
-    // of letting it run to completion only to be discarded by the
-    // staleness check below. Skipped entirely on a cache hit, since that
-    // path never touches the worker.
-    if (!cachedPositions && pendingRef.current.size > 0) {
-      terminateWorker("superseded by a newer layout request");
+    // Shape changed after we already have a layout on screen: coalesce a burst
+    // of changes into one reflow (FE-3).
+    if (!cachedPositions && lastPositionsRef.current && !force) {
+      if (relayoutTimerRef.current) clearTimeout(relayoutTimerRef.current);
+      relayoutTimerRef.current = setTimeout(() => {
+        relayoutTimerRef.current = null;
+        void computeLayoutRef.current(true);
+      }, RELAYOUT_DEBOUNCE_MS);
+      return;
     }
+
+    const gen = ++layoutGenRef.current;
+    inFlightRef.current = true;
 
     if (!cachedPositions) setIsLayouting(true);
 
@@ -267,7 +300,12 @@ export function useElkLayout(
           }))
       );
     } finally {
+      inFlightRef.current = false;
       if (gen === layoutGenRef.current) setIsLayouting(false);
+      if (rerunRef.current) {
+        rerunRef.current = false;
+        void computeLayoutRef.current();
+      }
     }
   // NOTE: nodeType intentionally excluded — layout always uses "base" dims.
   // nodeType only affects the visual rendering (useMemo below), not layout positions.
@@ -275,7 +313,8 @@ export function useElkLayout(
   }, [topology, viewMode, terminateWorker, getOrCreateWorker]);
 
   useEffect(() => {
-    computeLayout();
+    computeLayoutRef.current = computeLayout;
+    void computeLayout();
   }, [computeLayout]);
 
   // Apply nodeType (semantic zoom) without re-layout

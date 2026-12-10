@@ -622,9 +622,25 @@ func main() {
 	// Initialize WebSocket hub (C1.3: topology cache invalidation on resource events)
 	log.Info("Initializing WebSocket hub")
 	wsHub := websocket.NewHub(ctx)
+	aihandlers.SetAllowedOrigins(cfg.AllowedOrigins) // SEC-2
 	wsHub.SetTopologyInvalidator(topologyCache.InvalidateForClusterNamespace)
+	// REL-4: a UI subscribed over WebSocket must keep its cluster's informers
+	// alive; the idle TTL otherwise only counts REST access.
+	wsHub.SetClusterActivator(func(clusterID string) { _ = clusterService.GetInformerManager(clusterID) })
 	go wsHub.Run()
 	log.Info("WebSocket hub started")
+
+	// Feed the hub: every cluster's informer manager broadcasts resource
+	// changes to subscribed UIs. Without this the hub had no event source,
+	// so pods stayed "ContainerCreating" in the UI until the 5-minute poll.
+	if hooker, ok := clusterService.(interface {
+		SetInformerHook(func(clusterID string, im *k8s.InformerManager))
+	}); ok {
+		hooker.SetInformerHook(wsHub.AttachInformerManager)
+		log.Info("WebSocket hub attached to cluster informers")
+	} else {
+		log.Warn("cluster service does not support informer hooks; live resource updates disabled")
+	}
 
 	// Note: Kubernetes informer setup would be done when a cluster is added
 	// For now, we'll initialize it when needed
@@ -1233,6 +1249,10 @@ func main() {
 	if cfg.RequestTimeoutSec > 0 {
 		readTimeout = time.Duration(cfg.RequestTimeoutSec) * time.Second
 		writeTimeout = time.Duration(cfg.RequestTimeoutSec) * time.Second
+		// REL-8: the write deadline must outlast the handler budget, or a
+		// handler using its full budget has the response cut off the moment
+		// it finishes. Add a grace period for serialising/flushing.
+		writeTimeout += 15 * time.Second
 	}
 	shutdownTimeout := 10 * time.Second
 	if cfg.ShutdownTimeoutSec > 0 {
@@ -1246,6 +1266,17 @@ func main() {
 		bindAddr = "127.0.0.1"
 	}
 	addr := fmt.Sprintf("%s:%d", bindAddr, cfg.Port)
+	// SEC-1: authentication disabled + a network-reachable bind means anyone who
+	// can reach the port gets shell/exec/apply on every connected cluster. That
+	// is a legitimate choice for a trusted network, but it must never be
+	// silent. (Wildcard CORS origins never match here: origins are compared
+	// exactly, so "*" in AllowedOrigins is inert — warn so it isn't mistaken
+	// for protection.)
+	if warns := securityPostureWarnings(cfg, bindAddr); len(warns) > 0 {
+		for _, w := range warns {
+			log.Warn("SECURITY: " + w)
+		}
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Error("Failed to listen", "address", addr, "error", err)
@@ -1373,17 +1404,17 @@ func main() {
 		lmc.Stop()
 		log.Info("LMC stopped")
 	}
-	// Stop WebSocket hub
-	wsHub.Stop()
-	log.Info("WebSocket hub stopped")
-
-	// Graceful shutdown: drain in-flight requests
+	// Graceful shutdown: drain in-flight requests first (REL-10), then stop
+	// the hub so clients get their last frames and flushes don't hit a dead hub.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer shutdownCancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("Server forced to shutdown", "error", err)
 	}
+
+	wsHub.Stop()
+	log.Info("WebSocket hub stopped")
 
 	// Close the AI gRPC client after HTTP shutdown so any in-flight AI
 	// requests get a chance to finish.
@@ -1437,4 +1468,25 @@ func rolloutPathInterceptor(restHandler *rest.Handler, next http.Handler) http.H
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// securityPostureWarnings returns human-readable warnings for risky but
+// permitted configurations. Pure function so it is unit-testable.
+func securityPostureWarnings(cfg *config.Config, bindAddr string) []string {
+	var out []string
+	mode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+	if mode == "" || mode == "disabled" {
+		ip := net.ParseIP(strings.Trim(bindAddr, "[]"))
+		loopback := bindAddr == "localhost" || (ip != nil && ip.IsLoopback())
+		if !loopback {
+			out = append(out, fmt.Sprintf("authentication is DISABLED while listening on %s: anyone who can reach this port can open shells, exec into pods and apply/delete resources on every connected cluster. Set auth_mode=required (KUBILITICS_AUTH_MODE) or restrict network access.", bindAddr))
+		}
+	}
+	for _, o := range cfg.AllowedOrigins {
+		if strings.TrimSpace(o) == "*" {
+			out = append(out, "allowed_origins contains \"*\": wildcard origins are not supported and provide no protection; list explicit origins")
+			break
+		}
+	}
+	return out
 }

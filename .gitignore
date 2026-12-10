@@ -242,3 +242,5 @@ brain/certify-tools
 # pre-OSS-release cleanup (2026-10-11); regenerate it, don't commit it.
 /catalog.json
 docs/KNOWN-ISSUES.md
+
+nohup.out
