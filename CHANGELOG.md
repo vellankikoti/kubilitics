@@ -5,13 +5,19 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.6] - 2026-12-06
+## [1.2.6] - 2026-12-10
 
 
 ### Added
 
 - Surface real informer sync progress instead of a bare spinner by @vellankikoti ([994c01a](https://github.com/vellankikoti/kubilitics/commit/994c01a29ea780d4467ff4a25cb9d801e4675680))
 - Canonical articulation/betweenness/cascade/SPOF layer replaces drifted per-feature copies by @vellankikoti ([a685468](https://github.com/vellankikoti/kubilitics/commit/a685468e175e19cd233fd8cf83cd10e9fb5da467))
+- Result types, classifier, fix hints by @vellankikoti ([476cd12](https://github.com/vellankikoti/kubilitics/commit/476cd120545b8239a650b512c4023aa912dde02b))
+- Non-interactive bounded probe by @vellankikoti ([f967429](https://github.com/vellankikoti/kubilitics/commit/f967429272d9571740fdea448748430d2586e71d))
+- Scheduler with verdict-aware re-probe policy by @vellankikoti ([d39e926](https://github.com/vellankikoti/kubilitics/commit/d39e92612865dc0f4357700832f74de1bd544819))
+- /api/v1/preflight endpoints, kubeconfig-change re-probe, wiring by @vellankikoti ([89182a9](https://github.com/vellankikoti/kubilitics/commit/89182a954afe15d0fe397f0551d5e5000384f050))
+- Preflight client store, cluster prefs, friendly names by @vellankikoti ([c2dad91](https://github.com/vellankikoti/kubilitics/commit/c2dad9184759d8f0a738b9e3c46c2c1b8767863d))
+- Headlamp-style cluster table with preflight verdicts by @vellankikoti ([5c98160](https://github.com/vellankikoti/kubilitics/commit/5c98160078398c7de7de6ad7263fc6fadfa20c7c))
 
 
 ### Documentation
@@ -21,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Merge in the graph-canonicalization program's own detailed history by @vellankikoti ([4ab7f26](https://github.com/vellankikoti/kubilitics/commit/4ab7f26232b6157d4eaf19fd90ef98d5b0271342))
 - V1.2.6 real-artifact validation report by @vellankikoti ([2220637](https://github.com/vellankikoti/kubilitics/commit/22206370bfeac9cea65bd305b1560fbef56f9288))
 - V1.2.6 re-release addendum — dashboard-contradiction fix validation by @vellankikoti ([da47e29](https://github.com/vellankikoti/kubilitics/commit/da47e29922696871bc7a46891a79b46cd6b7bc9f))
+- Design spec and implementation plan by @vellankikoti ([39badea](https://github.com/vellankikoti/kubilitics/commit/39badea9e87f50d11689006f3903ec5dabd4b640))
+- V1.2.6 re-release addendum for cluster preflight by @vellankikoti ([d31e523](https://github.com/vellankikoti/kubilitics/commit/d31e5238e90cef50d087da841d93e9edf97b0ecb))
 
 
 ### Fixed
@@ -52,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Regenerate for v1.2.5 by @vellankikoti ([eb4eff4](https://github.com/vellankikoti/kubilitics/commit/eb4eff4bfe20411d2e01f9323820cc173772d3a9))
 - Bump version to 1.2.6 by @vellankikoti ([f890ec6](https://github.com/vellankikoti/kubilitics/commit/f890ec6b07ed14f0c03f5a826afc8468d706ea7a))
+- Regenerate for v1.2.6 by @vellankikoti ([4f4529c](https://github.com/vellankikoti/kubilitics/commit/4f4529c523c1ab4768c206fccd886bed1c8d78fa))
 
 ## [1.2.5] - 2026-10-14
 
