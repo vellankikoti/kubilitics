@@ -62,15 +62,13 @@ import {
 } from '@/components/icons/k8sSidebarIcons';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useResourceCounts } from '@/hooks/useResourceCounts';
+import type { ResourceCounts } from '@/hooks/useResourceCounts';
 import { useMetalLBInstalled } from '@/hooks/useMetalLBInstalled';
 import { useUIStore, useExpandSidebarOnSectionRoute } from '@/stores/uiStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { RecentResources } from '@/components/layout/RecentResources';
 import { useHoverPrefetch } from '@/hooks/useHoverPrefetch';
 import { BrandLogo } from '@/components/BrandLogo';
-import { useQueryClient } from '@tanstack/react-query';
-import { ClusterUnreachableBoundary } from '@/components/common/ClusterUnreachableBoundary';
 // Phase 7: FEATURE_PRESENCE_V2 deleted — /clusters is the only path.
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -672,7 +670,7 @@ function SidebarContent({
   isInitialLoad,
   metallbInstalled,
 }: {
-  counts: ReturnType<typeof useResourceCounts>['counts'];
+  counts: Partial<ResourceCounts>;
   isLoading: boolean;
   isInitialLoad: boolean;
   metallbInstalled: boolean;
@@ -961,33 +959,20 @@ const SECTION_ROUTES = ['/workloads', '/topology', ...WORKLOAD_PATHS, ...NETWORK
 
 // ─── Main Sidebar ────────────────────────────────────────────────────────────
 
+/**
+ * Navigation must work even when the cluster is slow or partly unreachable, so
+ * it deliberately does NOT subscribe to cluster-wide counts or reachability.
+ * The sidebar used to poll /summary every 60s for per-kind badges and wrapped
+ * itself in a "Cluster unreachable" banner; on large clusters that flashed
+ * false alarms and showed numbers that disagreed with the list pages. Each
+ * list page shows its own accurate "Showing 1–10 of N".
+ */
+const NO_COUNTS: Partial<ResourceCounts> = {};
+
 export function Sidebar() {
-  const {
-    counts,
-    isLoading,
-    isInitialLoad,
-    reachable,
-    stale,
-    errorMessage,
-    usingClientCache,
-  } = useResourceCounts();
   const { installed: metallbInstalled } = useMetalLBInstalled();
   const collapsed = useUIStore((s) => s.isSidebarCollapsed);
   const setCollapsed = useUIStore((s) => s.setSidebarCollapsed);
-  const qc = useQueryClient();
-  const sidebarNavigate = useNavigate();
-  // Phase 4 Task 4.11: wired into ClusterUnreachableBoundary. Invalidate the
-  // resilient summary query so a user-driven "Retry" hits the apiserver now;
-  // "Switch cluster" routes to the picker.
-  const handleRetryCounts = useCallback(() => {
-    void qc.invalidateQueries({ queryKey: ['resilient'] });
-    // Also invalidate the legacy summary key in case any other view still uses it.
-    void qc.invalidateQueries({ queryKey: ['backend', 'clusterSummary'] });
-  }, [qc]);
-  const handleSwitchCluster = useCallback(() => {
-    // Phase 7: /clusters is the onboarding-v2 picker — the only path.
-    sidebarNavigate('/clusters');
-  }, [sidebarNavigate]);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const mountedTime = useRef(Date.now());
 
@@ -1023,15 +1008,7 @@ export function Sidebar() {
     <div className="flex flex-col flex-1 min-h-0 bg-slate-50/10 dark:bg-transparent">
       {/* Traffic light clearance handled by Header.tsx pl-[78px] */}
       <div className="flex-1 min-h-0 overflow-y-auto px-5 pt-6 pb-4 scrollbar-thin scrollbar-thumb-slate-200 dark:scrollbar-thumb-slate-700 hover:scrollbar-thumb-slate-300 dark:hover:scrollbar-thumb-slate-600">
-        <ClusterUnreachableBoundary
-          isReachable={reachable}
-          isStale={stale || usingClientCache}
-          errorMessage={errorMessage ?? null}
-          onRetry={handleRetryCounts}
-          onSwitchCluster={handleSwitchCluster}
-        >
-          <SidebarContent counts={counts} isLoading={isLoading} isInitialLoad={isInitialLoad} metallbInstalled={metallbInstalled} />
-        </ClusterUnreachableBoundary>
+        <SidebarContent counts={NO_COUNTS} isLoading={false} isInitialLoad={false} metallbInstalled={metallbInstalled} />
       </div>
 
       {/* Fixed footer */}

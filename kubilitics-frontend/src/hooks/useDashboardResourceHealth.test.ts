@@ -279,50 +279,22 @@ describe('useDashboardResourceHealth', () => {
 
   // ── CronJobs ──────────────────────────────────────────────────────────────
 
-  describe('cronjobs — suspended', () => {
-    it('categorises Active vs Suspended', () => {
-      setupResourceData({
-        cronjobs: [
-          { metadata: { name: 'cj1', uid: '1', creationTimestamp: '' }, spec: { suspend: false } },
-          { metadata: { name: 'cj2', uid: '2', creationTimestamp: '' }, spec: { suspend: true } },
-          { metadata: { name: 'cj3', uid: '3', creationTimestamp: '' }, spec: { suspend: true } },
-        ],
-      });
-
-      const { result } = renderHook(() => useDashboardResourceHealth());
-      const cj = result.current.health.cronjobs as ResourceHealthSummary;
-
-      expect(cj.total).toBe(3);
-      const segMap = Object.fromEntries(cj.segments.map((s) => [s.label, s.count]));
-      expect(segMap.Active).toBe(1);
-      expect(segMap.Suspended).toBe(2);
+  describe('request budget (dashboard must not fetch whole lists it does not need)', () => {
+    it('requests only the lists its tiles need, all at the shared full-list limit', () => {
+      renderHook(() => useDashboardResourceHealth());
+      const kinds = new Set(mockUseK8sResourceList.mock.calls.map((c) => c[0] as string));
+      // ConfigMaps / Secrets / CronJobs tiles keep their counts (from /summary) but no
+      // longer pull entire lists just to draw a distribution bar.
+      for (const heavy of ['configmaps', 'secrets', 'cronjobs']) expect(kinds.has(heavy)).toBe(false);
+      for (const needed of ['nodes', 'deployments', 'services', 'daemonsets', 'namespaces']) expect(kinds.has(needed)).toBe(true);
+      for (const call of mockUseK8sResourceList.mock.calls) expect((call[2] as { limit?: number }).limit).toBe(5000);
     });
-  });
 
-  // ── Secrets ───────────────────────────────────────────────────────────────
-
-  describe('secrets — type distribution', () => {
-    it('categorises secret types correctly', () => {
-      setupResourceData({
-        secrets: [
-          { metadata: { name: 's1', uid: '1', creationTimestamp: '' }, type: 'Opaque' },
-          { metadata: { name: 's2', uid: '2', creationTimestamp: '' }, type: 'kubernetes.io/tls' },
-          { metadata: { name: 's3', uid: '3', creationTimestamp: '' }, type: 'kubernetes.io/service-account-token' },
-          { metadata: { name: 's4', uid: '4', creationTimestamp: '' }, type: 'kubernetes.io/dockerconfigjson' },
-          { metadata: { name: 's5', uid: '5', creationTimestamp: '' }, type: 'bootstrap.kubernetes.io/token' },
-        ],
-      });
-
-      const { result } = renderHook(() => useDashboardResourceHealth());
-      const sec = result.current.health.secrets as ResourceHealthSummary;
-
-      expect(sec.total).toBe(5);
-      const segMap = Object.fromEntries(sec.segments.map((s) => [s.label, s.count]));
-      expect(segMap.Opaque).toBe(1);
-      expect(segMap.TLS).toBe(1);
-      expect(segMap['SA Token']).toBe(1);
-      expect(segMap.Docker).toBe(1);
-      expect(segMap.Other).toBe(1);
+    it('does not request the pods list when the overview already carries pod status', () => {
+      mockUseClusterOverview.mockReturnValue({ data: { pod_status: { running: 3, pending: 0, failed: 0, succeeded: 1 } } });
+      renderHook(() => useDashboardResourceHealth());
+      const podsCall = mockUseK8sResourceList.mock.calls.find((c) => c[0] === 'pods');
+      expect((podsCall?.[2] as { enabled?: boolean }).enabled).toBe(false);
     });
   });
 });

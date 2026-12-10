@@ -48,6 +48,10 @@ export interface ResourceListParams {
   sortOrder?: 'asc' | 'desc';
   /** Offset-based pagination offset (0-indexed). Requires informer cache. */
   offset?: number;
+  /** Server-side card filter id (kind-specific, e.g. pods: running|succeeded|pending|failed). */
+  facet?: string;
+  /** Ask for metadata.facets: counts of every facet over the whole scoped set (plus `all`). */
+  facets?: boolean;
   /**
    * LOADING-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md): React Query's per-query
    * cancellation signal, forwarded to backendRequest so an unmounted/stale query
@@ -82,6 +86,8 @@ export async function listResources(
   if (params?.sortBy) search.set('sortBy', params.sortBy);
   if (params?.sortOrder) search.set('sortOrder', params.sortOrder);
   if (params?.offset !== undefined) search.set('offset', String(params.offset));
+  if (params?.facet) search.set('facet', params.facet);
+  if (params?.facets) search.set('facets', '1');
   const query = search.toString();
   const path = `clusters/${encodeURIComponent(clusterId)}/resources/${encodeURIComponent(kind)}${query ? `?${query}` : ''}`;
   try {
@@ -328,6 +334,8 @@ export interface ConfigMapStats {
   immutable: number;
   inUse: number;
   unused: number;
+  /** "namespace/name" -> number of pods referencing the ConfigMap */
+  usedBy?: Record<string, number>;
 }
 
 /**
@@ -342,6 +350,23 @@ export async function getConfigMapStats(
 ): Promise<ConfigMapStats> {
   const path = `clusters/${encodeURIComponent(clusterId)}/resources/configmaps/stats`;
   return backendRequest<ConfigMapStats>(baseUrl, path);
+}
+
+/** Response shape for GET .../resources/services/stats */
+export interface ServiceStats {
+  /** "namespace/name" -> ready/total endpoint addresses */
+  endpoints: Record<string, { ready: number; total: number }>;
+  /** "namespace/name" of pod-backed services with no ready or some not-ready addresses */
+  unhealthy: string[];
+}
+
+/**
+ * GET .../resources/services/stats
+ * One cache pass on the backend; replaces one /endpoints request per row.
+ */
+export async function getServiceStats(baseUrl: string, clusterId: string): Promise<ServiceStats> {
+  const path = `clusters/${encodeURIComponent(clusterId)}/resources/services/stats`;
+  return backendRequest<ServiceStats>(baseUrl, path);
 }
 
 /** Response shape for GET .../resources/secrets/stats */

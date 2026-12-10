@@ -1627,3 +1627,57 @@ at the next upstream release of the relevant tool.
      `internal/api/websocket/attach_informer_test.go`.
   Lesson: the earlier "do not activate" note on the dormant WS path predates
   the CONTAM-1 cluster-scoping fix; the path is now scoped and enabled.
+
+- **P0 — list pages: wrong totals/counters, name search returns unrelated rows, page 2 repeats page 1, multi-namespace ignored, filters lost on "Back to <list>", circular "radio-looking" checkboxes (2026-12-10).**
+  User report on a 32-node / 1,496-pod OpenShift cluster (IMG_2036–2038): Services "Total 10 / Showing 1–10 of 10" next to a sidebar badge of 326; Deployments "Total 10" vs 238; dashboard "496 active pods" of 1,496.
+  Root causes (all reproduced by tests before fixing):
+  1. `ListResources` direct-API fallback (used whenever an informer kind is not served from cache — common on large/RBAC-restricted clusters) ignored `search` and `offset`, reported `total = len(returned page)` (the API server's watch-cache lists carry no `remainingItemCount`), and capped every list at 500 (so the dashboard's `limit=5000` pod list returned 500 → "496 active"). Multi-namespace merged `limit/N` per namespace and reported the wrong total. Fix: `rest/list_fallback.go` — `listAllPages` walks limit/continue to completion (bounded at 5,000, flagged `metadata.truncated`), `applyListQuery` filters/sorts/pages in memory with the cache path's exact contract. Tests: `rest/list_fallback_test.go`.
+  2. Stat cards were counted from the rows on screen (`services.filter(...)` over a 10-row page). New `hooks/useFullListStats.ts` (shared React Query cache) feeds Services/Deployments/ReplicaSets. **Other paginated pages (ConfigMaps, CronJobs, DaemonSets, Ingresses, Jobs, PVCs, Secrets, StatefulSets) still count page rows — same one-line change each; not yet done.**
+  3. 11 paginated pages passed only a single `namespace` to the server and did no client filtering in backend mode, so selecting 2+ namespaces filtered nothing. Now pass `namespaces`.
+  4. `<NamespaceFilter>` built its options from the current page of rows (≤10 namespaces). It now reads the cluster's real namespace list (`useNamespacesFromCluster`), keeps selected-but-absent entries, and adds "Select N matching" + a selected counter.
+  5. Namespace filter lived only in `?ns=` — "Back to Pods" is a bare link, so it vanished. `useNamespaceFilter` now falls back to session storage per cluster + route; the search box persists the same way (`useListSearchState`, 27 pages).
+  6. Checkboxes looked like radios: theme `--radius: 1rem` makes `rounded-sm` (= radius − 4px = 12px) a perfect circle on a 16px box. `components/ui/checkbox.tsx` now uses a fixed 4px radius (68 files inherit), supports indeterminate, and follows the Emil Kowalski design-eng rules (specific transition properties, strong ease-out <200ms, press-scale, reduced-motion).
+
+- **Follow-up (2026-12-10): counters, column filters and card clicks now operate on the whole cluster; sidebar counters + eager prefetch removed.**
+  - *Cards/filters were page-local.* Stat cards and column filters ran over the 10 rows on screen (clicking "NodePort 3" filtered the visible page to nothing). The 8 template list pages (Services, Deployments, ReplicaSets, DaemonSets, StatefulSets, Jobs, CronJobs, Ingresses) now load the full list once (`FULL_LIST_LIMIT` = 5,000, `lib/listLimits.ts`) and reuse their existing client-side mode to filter/sort/count/page over the whole set; server pagination remains the first-paint path and the fallback for lists >= 5,000. Stat cards follow the namespace/search selection and shimmer until the full set arrives. Pods counts statuses over the whole scoped set (shared cache with the dashboard). ConfigMaps/Secrets/PVCs already take tiles from backend aggregates (unchanged); their column filters are still page-local.
+  - *Sidebar:* removed per-kind count badges and the "Cluster unreachable" wrapper — they depended on `/summary` polled every 60s, flashed false alarms on large clusters and disagreed with list pages (2437 vs 1947). `Sidebar.no-counts.test.tsx` locks it; the two old banner tests were deleted with the behavior.
+  - *Eager prefetch removed:* `usePrefetchResources` listed 13 kinds (full Secrets/ConfigMaps/Pods) on every connect under a React Query key no page reads.
+  - *AI polling:* `/ai/status` and `/ai/capabilities` polled every 5s while healthy; now 30s healthy / 10s degraded or unknown.
+  - Verified locally (Playwright against a real backend + vite + kind): 17/17 + 7/7 checks, incl. 23 services over 3 pages (cards 23/16/7 = kubectl), card-click filtering across pages, name search, multi-namespace, "Back to Pods" restoring namespace + search.
+  - **Not done:** Services' "Unhealthy Endpoints" card is a hardcoded 0 (its filter column is also constant). ConfigMaps/Secrets/PVCs column filters remain page-local. Lists >= 5,000 items stay on server pagination (page-local cards).
+     cluster needs `kubectl get nodes -o custom-columns=N:.metadata.name,MEM:.status.allocatable.memory`.
+  3. *Which number is true*: Headlamp's 3,272 GB total is plausible (102 GB/node for 827 cores); Kubilitics's
+     111 GiB was not. Headlamp's 815 GB "requested" most likely also counts Succeeded/Failed Job pods, which hold
+     no scheduler reservation (Kubilitics correctly excludes them: "496 active" of 1,496) — unverified.
+
+- **Follow-up (2026-12-10): dashboard API traffic 44 → 26 calls / 25s (measured, local).**
+  `ClusterCapacity` and `ClusterEfficiencyCard` computed actual usage through `useClusterUtilization` — one request PER NODE every 30s (32 on a 32-node cluster). Both now read the overview's server-side aggregate (`useOverviewUtilization`, one metrics-server list in Go with the real Quantity parser); the memory % stays correct even when the client cannot read node memory. `useDashboardResourceHealth` fetched whole lists of nodes/pods/deployments/services/daemonsets/namespaces/**configmaps/secrets/cronjobs** at `limit: 500` (silently truncating pods at 500) just to draw tile bars; it now fetches only what the tiles need at the shared 5,000 limit (one cached request per kind, shared with the list pages), skips pods when the overview has pod status, and drops the ConfigMaps/Secrets/CronJobs distribution bars (tiles keep their counts).
+  Remaining duplicates are React Query dev-mode double-mounts and `/summary` (sidebar no longer polls it).
+
+- **Card matrix audit (2026-12-10): every stat card on every list page, clicked from a clean load, compared with the table footer, visible rows and kubectl.** First run 42/54 consistent. Root causes fixed: Pods filtered by raw `status.phase` on the server while the cards counted the derived status (card "Pending 4" vs footer 7 — ErrImagePull pods are phase Pending); only 4 of 12 derived statuses belonged to any card (CrashLoop/ImagePull/OOM pods were in none) — now one shared `POD_CARD_STATUSES` grouping so cards always sum to the total; ConfigMaps/Secrets/PVCs drew rows from a server page while cards counted a separate full list (clicks filtered the wrong set) — now full-set client mode like the other pages. After fixes: 54/54, Pods cards 30+12+4+6 = 52 = kubectl. Harness: fixtures in a throwaway namespace + Playwright (see session notes; not committed).
+  Still open: ConfigMaps issues ~100 per-item consumer requests per visit for the per-row In-use badge (should become one backend call); lists >= 5,000 items stay page-local; Services "Unhealthy Endpoints" is a hardcoded 0; DaemonSets cards (Fully/Partially) do not sum to Total when a DaemonSet has 0 ready pods.
+
+## 2026-12-10 — List-page follow-ups: per-row request fan-outs, dead/lying cards, large lists (FIXED, except where noted)
+
+Found by clicking every stat card on every list page against a kind cluster and `kubectl` ground truth
+(Playwright matrix: click card -> compare card number, table total, visible rows).
+
+| Finding | Root cause | Fix |
+|---|---|---|
+| ConfigMaps made ~100 `/consumers` requests per visit | per-row `useQueries` fan-out (first 100 only) | `GET .../configmaps/stats` now returns `usedBy` ("ns/name" -> pod count); page makes 0 per-row calls (measured: 0 with 136 ConfigMaps) |
+| Services "Unhealthy Endpoints" hardcoded 0; Endpoints column = 1 request per row | stats `unhealthyEndpoints: 0`; per-row `useQueries` | new `GET .../services/stats` (one cache pass over Services+Endpoints): per-service ready/total + unhealthy list. Unhealthy = has selector, not ExternalName, and 0 ready or any not-ready address |
+| DaemonSets Fully+Partial != Total; DS with 0 ready in no card; Node Coverage averaged all items over the filtered count | card predicates differed from the filter they apply (`available===desired` vs status) | cards now count exactly what their click filters; added "Not Ready" card; "Updating" card made clickable via `isUpdating` filter column |
+| NetworkPolicies Ingress/Egress cards 2 vs 1 row | card counts policies *applying to* Ingress (incl. "Both"), filter matched exact `policyTypes` value | dedicated `hasIngress`/`hasEgress` filter columns using the same predicate as the count |
+| Dead cards: no onClick or `onClick={() => {}}` (APIServices, Leases, ControllerRevisions, DeviceClasses, PodTemplates, RoleBindings, ServiceAccounts, VPA, NetworkPolicies Default Deny, CronJobs) | never wired | wired to hidden filter columns; Leases "Held" now excludes expired (same rule as the leaseState column) |
+| CronJobs "Overdue" always 0, "Success Rate (7d)" always "-", "On Schedule" really "has ever run" | hardcoded placeholders | removed the two placeholder cards; renamed to "Has Run" and made it filter |
+| Events "Resources Affected" click only cleared filters | metric (distinct objects), not a row subset | plain non-clickable metric |
+| Lists >= 5000 items: cards/filters covered only loaded rows | browser holds at most FULL_LIST_LIMIT rows | **FIXED (server-side facets)**: `GET .../resources/{kind}?facets=1&facet=<id>` counts every card over the whole scoped set in the informer cache and filters before paging (`list_facets.go`, 12 kinds). Pages switch to it automatically past the limit (`useServerFacets`). Go predicates are twins of each page's `transformResource`; pinned by `list_facets_test.go` and by running the live card matrix with `VITE_FULL_LIST_LIMIT=1` (forces every list into server mode): same numbers as client mode, equal to kubectl. Deployments "Scale Events" (events-based, client only) is non-clickable in this mode. |
+
+Intentionally still non-clickable (metrics, not row subsets): DaemonSets Node Coverage, Jobs Completion Rate,
+StatefulSets PVC Bound, LimitRanges Namespaces Covered, NetworkPolicies Unprotected Pods, IngressClasses Controllers,
+PodTemplates Namespaces, ResourceSlices By Driver/Nodes/Pools.
+Not audited live (no fixtures / CRD-backed): VPA, DeviceClasses, ResourceSlices, VolumeSnapshots*, BGP/IPAddressPools.
+
+Also removed: Ingresses "TLS Expiring" (hardcoded 0, never computed). ReplicaSets "Mismatched" now counts the same rows its click selects;
+legacy `kubernetes.io/dockercfg` Secrets now count under "Docker Config" in both modes.
+To exercise the >5000 path on a small cluster: `VITE_FULL_LIST_LIMIT=1 npx vite` (backend unchanged).

@@ -48,6 +48,9 @@ import { StorageIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { usePaginatedResourceList, useServerPaginatedResourceList, useDeleteK8sResource, usePatchK8sResource, calculateAge, type KubernetesResource } from '@/hooks/useKubernetes';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
@@ -154,7 +157,7 @@ function mapPVC(pvc: K8sPVC): PVC {
 export default function PersistentVolumeClaims() {
  const navigate = useNavigate();
  const { isConnected } = useConnectionStatus();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -176,6 +179,12 @@ export default function PersistentVolumeClaims() {
  // full list.
  const { data, isLoading: statsIsLoading, isError: statsIsError, refetch: statsRefetch } = usePaginatedResourceList<K8sPVC>('persistentvolumeclaims');
 
+ // Full-set mode: `data.allItems` already holds the whole list (FULL_LIST_LIMIT). When it is complete,
+ // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
+ // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
+ const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
+ const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -187,21 +196,28 @@ export default function PersistentVolumeClaims() {
    refetch: rowsServerRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sPVC>('persistentvolumeclaims', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
- const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
- const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
- const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
- const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
- const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
+ const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
+ const isError = serverMode ? rowsServerIsError : statsIsError;
+ const isFetching = serverMode ? rowsServerIsFetching : false;
+ const dataUpdatedAt = serverMode ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (serverMode) rowsServerRefetch(); };
  const rowItems: K8sPVC[] = useMemo(() => {
-   return isBackendAvailable && isConnected ? serverItems : [];
- }, [isBackendAvailable, serverItems, isConnected]);
+   return serverMode && isConnected ? serverItems : [];
+ }, [serverMode, serverItems, isConnected]);
 
  const deleteResource = useDeleteK8sResource('persistentvolumeclaims');
  const patchPVCResource = usePatchK8sResource('persistentvolumeclaims');
@@ -220,7 +236,7 @@ export default function PersistentVolumeClaims() {
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return rowItems.map(mapPVC);
  }
@@ -231,7 +247,7 @@ export default function PersistentVolumeClaims() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, rowItems, items, searchQuery, selectedNamespaces]);
+ }, [serverMode, rowItems, items, searchQuery, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<PVC>[] = useMemo(
  () => [
@@ -276,12 +292,12 @@ export default function PersistentVolumeClaims() {
    setPageIndex(0);
  }, [sortKey, sortOrder]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const backendBaseUrl = getEffectiveBackendBaseUrl(useBackendConfigStore((s) => s.backendBaseUrl));
  const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
@@ -335,15 +351,15 @@ export default function PersistentVolumeClaims() {
  }, [consumersQueries, itemsOnPage]);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No PVCs' : undefined),
@@ -583,11 +599,11 @@ export default function PersistentVolumeClaims() {
  />
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-5 gap-4', !isConnected && 'opacity-60')}>
- <ListPageStatCard label="Total PVCs" value={stats.total} icon={Database} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Bound" value={stats.bound} icon={Database} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Bound')} onClick={() => setColumnFilter('status', new Set(['Bound']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Bound') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
- <ListPageStatCard label="Pending" value={stats.pending} icon={Database} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Pending')} onClick={() => setColumnFilter('status', new Set(['Pending']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Pending') && 'ring-2 ring-amber-600')} isLoading={isLoading} />
- <ListPageStatCard label="Lost" value={stats.lost} icon={Database} iconColor="text-destructive" valueClassName="text-destructive" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Lost')} onClick={() => setColumnFilter('status', new Set(['Lost']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Lost') && 'ring-2 ring-destructive')} isLoading={isLoading} />
- <ListPageStatCard label="Expanding" value={stats.expanding} icon={Database} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Expanding')} onClick={() => setColumnFilter('status', new Set(['Expanding']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Expanding') && 'ring-2 ring-blue-500')} isLoading={isLoading} />
+ <ListPageStatCard label="Total PVCs" value={stats.total} icon={Database} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} {...fc('all')} />
+ <ListPageStatCard label="Bound" value={stats.bound} icon={Database} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Bound')} onClick={() => setColumnFilter('status', new Set(['Bound']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Bound') && 'ring-2 ring-emerald-500')} isLoading={isLoading} {...fc('bound')} />
+ <ListPageStatCard label="Pending" value={stats.pending} icon={Database} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Pending')} onClick={() => setColumnFilter('status', new Set(['Pending']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Pending') && 'ring-2 ring-amber-600')} isLoading={isLoading} {...fc('pending')} />
+ <ListPageStatCard label="Lost" value={stats.lost} icon={Database} iconColor="text-destructive" valueClassName="text-destructive" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Lost')} onClick={() => setColumnFilter('status', new Set(['Lost']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Lost') && 'ring-2 ring-destructive')} isLoading={isLoading} {...fc('lost')} />
+ <ListPageStatCard label="Expanding" value={stats.expanding} icon={Database} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Expanding')} onClick={() => setColumnFilter('status', new Set(['Expanding']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Expanding') && 'ring-2 ring-blue-500')} isLoading={isLoading} {...fc('expanding')} />
  </div>
 
  <BulkActionBar

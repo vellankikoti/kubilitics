@@ -62,6 +62,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 import { useActiveClusterId } from '@/hooks/useActiveClusterId';
 interface ServiceAccountResource extends KubernetesResource {
@@ -164,7 +165,7 @@ export default function ServiceAccounts() {
  const selectedItems = multiSelect.selectedIds;
  const patchSA = usePatchK8sResource('serviceaccounts');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -194,6 +195,7 @@ export default function ServiceAccounts() {
  { columnId: 'status', getValue: () => 'Active', sortable: false, filterable: false },
  { columnId: 'hasTokens', getValue: (i) => i.tokens > 0 ? 'Yes' : 'No', sortable: true, filterable: true },
  { columnId: 'hasImagePullSecrets', getValue: (i) => i.imagePullSecrets > 0 ? 'Yes' : 'No', sortable: true, filterable: true },
+ { columnId: 'isDefault', getValue: (i) => (i.name === 'default' ? 'Yes' : 'No'), sortable: false, filterable: true },
  { columnId: 'secrets', getValue: (i) => String(i.secrets), sortable: true, filterable: false, compare: (a, b) => a.secrets - b.secrets },
  { columnId: 'imagePullSecrets', getValue: (i) => String(i.imagePullSecrets), sortable: true, filterable: false, compare: (a, b) => a.imagePullSecrets - b.imagePullSecrets },
  { columnId: 'tokens', getValue: (i) => String(i.tokens), sortable: true, filterable: false, compare: (a, b) => a.tokens - b.tokens },
@@ -376,7 +378,7 @@ export default function ServiceAccounts() {
  <ListPageStatCard label="Total" value={stats.total} icon={UserCircle} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="With Tokens" value={stats.withTokens} icon={UserCircle} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.hasTokens?.size === 1 && columnFilters.hasTokens.has('Yes')} onClick={() => setColumnFilter('hasTokens', new Set(['Yes']))} className={cn(columnFilters.hasTokens?.size === 1 && columnFilters.hasTokens.has('Yes') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
  <ListPageStatCard label="With Image Pull Secrets" value={stats.withImagePullSecrets} icon={UserCircle} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.hasImagePullSecrets?.size === 1 && columnFilters.hasImagePullSecrets.has('Yes')} onClick={() => setColumnFilter('hasImagePullSecrets', new Set(['Yes']))} className={cn(columnFilters.hasImagePullSecrets?.size === 1 && columnFilters.hasImagePullSecrets.has('Yes') && 'ring-2 ring-blue-500')} isLoading={isLoading} />
- <ListPageStatCard label="Default" value={stats.defaultNamed} icon={UserCircle} iconColor="text-muted-foreground" title="Named &quot;default&quot;" isLoading={isLoading} />
+ <ListPageStatCard label="Default" selected={columnFilters.isDefault?.size === 1 && columnFilters.isDefault.has('Yes')} onClick={() => setColumnFilter('isDefault', columnFilters.isDefault?.size === 1 && columnFilters.isDefault.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.isDefault?.size === 1 && columnFilters.isDefault.has('Yes') && 'ring-2 ring-primary')} value={stats.defaultNamed} icon={UserCircle} iconColor="text-muted-foreground" title="Named &quot;default&quot;" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

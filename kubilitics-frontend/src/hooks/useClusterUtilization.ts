@@ -10,6 +10,7 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { getNodeMetrics, listResources } from '@/services/backendApiClient';
 import { parseK8sCpuToMillicores, parseK8sQuantityToBytes } from '@/lib/k8sQuantity';
+import { sumNodeCapacity, type NodeLike } from '@/lib/clusterCapacity';
 
 /* ─── Parsing helpers ───
  * METRICS-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md): these previously
@@ -31,6 +32,7 @@ interface NodeInfo {
   name: string;
   allocatableCpuMillicores: number;
   allocatableMemoryBytes: number;
+  memoryUnreadable: boolean;
 }
 
 export interface ClusterUtilization {
@@ -42,6 +44,8 @@ export interface ClusterUtilization {
   memoryTotalBytes: number;
   nodeCount: number;
   metricsAvailable: boolean;
+  /** True when any node's allocatable memory could not be read, so memoryTotalBytes/memoryPercent are partial. */
+  memoryCapacityIncomplete: boolean;
 }
 
 export function useClusterUtilization(clusterId: string | undefined) {
@@ -58,6 +62,7 @@ export function useClusterUtilization(clusterId: string | undefined) {
         name: node.metadata?.name ?? '',
         allocatableCpuMillicores: parseCpuMillicores(node.status?.allocatable?.cpu ?? '0'),
         allocatableMemoryBytes: parseMemoryBytes(node.status?.allocatable?.memory ?? '0'),
+        memoryUnreadable: sumNodeCapacity([node as NodeLike]).nodesMissingMem > 0,
       }));
       return items;
     },
@@ -123,6 +128,7 @@ export function useClusterUtilization(clusterId: string | undefined) {
     memoryTotalBytes,
     nodeCount: nodes.length,
     metricsAvailable: anyMetricsSucceeded,
+    memoryCapacityIncomplete: nodes.some((n) => n.memoryUnreadable),
   };
 
   // nodesQuery failing previously produced nodeCount:0, cpuPercent:0,

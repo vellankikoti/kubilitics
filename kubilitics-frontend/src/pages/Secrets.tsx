@@ -46,6 +46,9 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { SecretIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -83,7 +86,7 @@ interface K8sSecret extends KubernetesResource {
 
 const typeLabel = (t: string): string => {
  if (t === 'kubernetes.io/service-account-token') return 'SA Token';
- if (t === 'kubernetes.io/dockerconfigjson') return 'Docker Config';
+ if (t === 'kubernetes.io/dockerconfigjson' || t === 'kubernetes.io/dockercfg') return 'Docker Config';
  if (t === 'kubernetes.io/tls') return 'TLS';
  return t || 'Opaque';
 };
@@ -192,7 +195,7 @@ export default function Secrets() {
  const setSelectedItems = (s: Set<string>) => { if (s.size === 0) multiSelect.clearSelection(); else multiSelect.selectAll(Array.from(s)); };
  const patchSecretResource = usePatchK8sResource('secrets');
  const [showCreateWizard, setShowCreateWizard] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -216,6 +219,12 @@ export default function Secrets() {
  });
  const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
 
+ // Full-set mode: `data.allItems` already holds the whole list (FULL_LIST_LIMIT). When it is complete,
+ // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
+ // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
+ const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
+ const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -227,21 +236,28 @@ export default function Secrets() {
    refetch: rowsServerRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sSecret>('secrets', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
- const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
- const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
- const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
- const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
- const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
+ const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
+ const isError = serverMode ? rowsServerIsError : statsIsError;
+ const isFetching = serverMode ? rowsServerIsFetching : false;
+ const dataUpdatedAt = serverMode ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (serverMode) rowsServerRefetch(); };
  const rowItems: K8sSecret[] = useMemo(() => {
-   return isBackendAvailable && isConnected ? serverItems : [];
- }, [isBackendAvailable, serverItems, isConnected]);
+   return serverMode && isConnected ? serverItems : [];
+ }, [serverMode, serverItems, isConnected]);
 
  // eslint-disable-next-line react-hooks/exhaustive-deps
  const allItems = (data?.allItems ?? []) as K8sSecret[];
@@ -268,7 +284,7 @@ export default function Secrets() {
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return rowItems.map(mapSecret);
  }
@@ -280,7 +296,7 @@ export default function Secrets() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<Secret>[] = useMemo(
  () => [
@@ -355,16 +371,16 @@ export default function Secrets() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const consumersQueries = useQueries({
  queries: itemsOnPage.map((s) => ({
@@ -419,7 +435,7 @@ export default function Secrets() {
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No secrets' : undefined),
@@ -585,11 +601,11 @@ data: {}
  />
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-5 gap-4', !isConnected && 'opacity-60')}>
- <ListPageStatCard label="Total" value={stats.total} icon={KeyRound} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Opaque" value={stats.opaque} icon={KeyRound} iconColor="text-muted-foreground" selected={columnFilters.type?.size === 1 && columnFilters.type.has('Opaque')} onClick={() => setColumnFilter('type', new Set(['Opaque']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('Opaque') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} />
- <ListPageStatCard label="TLS" value={stats.tls} icon={KeyRound} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.type?.size === 1 && columnFilters.type.has('TLS')} onClick={() => setColumnFilter('type', new Set(['TLS']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('TLS') && 'ring-2 ring-blue-500')} isLoading={isLoading} />
- <ListPageStatCard label="Docker Config" value={stats.docker} icon={KeyRound} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.type?.size === 1 && columnFilters.type.has('Docker Config')} onClick={() => setColumnFilter('type', new Set(['Docker Config']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('Docker Config') && 'ring-2 ring-amber-500')} isLoading={isLoading} />
- <ListPageStatCard label="Service Account" value={stats.sa} icon={KeyRound} iconColor="text-muted-foreground" selected={columnFilters.type?.size === 1 && columnFilters.type.has('SA Token')} onClick={() => setColumnFilter('type', new Set(['SA Token']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('SA Token') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} />
+ <ListPageStatCard label="Total" value={stats.total} icon={KeyRound} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} {...fc('all')} />
+ <ListPageStatCard label="Opaque" value={stats.opaque} icon={KeyRound} iconColor="text-muted-foreground" selected={columnFilters.type?.size === 1 && columnFilters.type.has('Opaque')} onClick={() => setColumnFilter('type', new Set(['Opaque']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('Opaque') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} {...fc('opaque')} />
+ <ListPageStatCard label="TLS" value={stats.tls} icon={KeyRound} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.type?.size === 1 && columnFilters.type.has('TLS')} onClick={() => setColumnFilter('type', new Set(['TLS']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('TLS') && 'ring-2 ring-blue-500')} isLoading={isLoading} {...fc('tls')} />
+ <ListPageStatCard label="Docker Config" value={stats.docker} icon={KeyRound} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.type?.size === 1 && columnFilters.type.has('Docker Config')} onClick={() => setColumnFilter('type', new Set(['Docker Config']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('Docker Config') && 'ring-2 ring-amber-500')} isLoading={isLoading} {...fc('docker')} />
+ <ListPageStatCard label="Service Account" value={stats.sa} icon={KeyRound} iconColor="text-muted-foreground" selected={columnFilters.type?.size === 1 && columnFilters.type.has('SA Token')} onClick={() => setColumnFilter('type', new Set(['SA Token']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type.has('SA Token') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} {...fc('sa')} />
  </div>
 
  <BulkActionBar

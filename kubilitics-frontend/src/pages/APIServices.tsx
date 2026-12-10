@@ -139,6 +139,8 @@ export default function APIServices() {
  { columnId: 'group', getValue: (i) => i.group, sortable: true, filterable: false },
  { columnId: 'version', getValue: (i) => i.version, sortable: true, filterable: false },
  { columnId: 'status', getValue: (i) => i.status, sortable: true, filterable: true },
+ { columnId: 'availability', getValue: (i) => (i.status === 'Available' ? 'Available' : 'Unavailable'), sortable: false, filterable: true },
+ { columnId: 'scope', getValue: (i) => (i.service === 'Local' ? 'Local' : 'Aggregated'), sortable: false, filterable: true },
  { columnId: 'insecureSkipTLS', getValue: (i) => (i.insecureSkipTLS ? 'Yes' : 'No'), sortable: true, filterable: false },
  {
    columnId: 'age',
@@ -291,10 +293,10 @@ export default function APIServices() {
  />
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-4 gap-4', !isConnected && 'opacity-60')}>
- <ListPageStatCard label="Total API Services" value={stats.total} icon={FileCode} iconColor="text-primary" isLoading={isLoading} />
- <ListPageStatCard label="Available" value={stats.available} icon={FileCode} iconColor="text-emerald-600" isLoading={isLoading} />
- <ListPageStatCard label="Unavailable" value={stats.unavailable} icon={FileCode} iconColor="text-rose-600" isLoading={isLoading} />
- <ListPageStatCard label="Local" value={stats.local} icon={FileCode} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="Total API Services" value={stats.total} icon={FileCode} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
+ <ListPageStatCard label="Available" selected={columnFilters.availability?.size === 1 && columnFilters.availability.has('Available')} onClick={() => setColumnFilter('availability', columnFilters.availability?.size === 1 && columnFilters.availability.has('Available') ? null : new Set(['Available']))} className={cn(columnFilters.availability?.size === 1 && columnFilters.availability.has('Available') && 'ring-2 ring-primary')} value={stats.available} icon={FileCode} iconColor="text-emerald-600" isLoading={isLoading} />
+ <ListPageStatCard label="Unavailable" selected={columnFilters.availability?.size === 1 && columnFilters.availability.has('Unavailable')} onClick={() => setColumnFilter('availability', columnFilters.availability?.size === 1 && columnFilters.availability.has('Unavailable') ? null : new Set(['Unavailable']))} className={cn(columnFilters.availability?.size === 1 && columnFilters.availability.has('Unavailable') && 'ring-2 ring-primary')} value={stats.unavailable} icon={FileCode} iconColor="text-rose-600" isLoading={isLoading} />
+ <ListPageStatCard label="Local" selected={columnFilters.scope?.size === 1 && columnFilters.scope.has('Local')} onClick={() => setColumnFilter('scope', columnFilters.scope?.size === 1 && columnFilters.scope.has('Local') ? null : new Set(['Local']))} className={cn(columnFilters.scope?.size === 1 && columnFilters.scope.has('Local') && 'ring-2 ring-primary')} value={stats.local} icon={FileCode} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  {/* Bulk Actions Bar */}

@@ -514,6 +514,10 @@ export function useServerPaginatedResourceList<T extends KubernetesResource>(
     sortOrder?: 'asc' | 'desc';
     fieldSelector?: string;
     namespaces?: string[];
+    /** Server-side card filter (see ResourceListParams.facet). */
+    facet?: string;
+    /** Request per-facet counts over the whole scoped set. */
+    facets?: boolean;
   }
 ) {
   const isBackendConfigured = useBackendConfigStore((s) => s.isBackendConfigured());
@@ -538,21 +542,23 @@ export function useServerPaginatedResourceList<T extends KubernetesResource>(
   const sortRef = useRef(`${options?.sortBy}-${options?.sortOrder}`);
   const pageSizeRef = useRef(pageSize);
   const fieldSelectorRef = useRef(options?.fieldSelector);
+  const facetRef = useRef(options?.facet);
   const namespaceRef = useRef(namespace);
   const namespacesKey = options?.namespaces ? [...options.namespaces].sort().join(',') : '';
   const namespacesRef = useRef(namespacesKey);
   useEffect(() => {
     const newSort = `${options?.sortBy}-${options?.sortOrder}`;
-    if (searchRef.current !== options?.search || sortRef.current !== newSort || pageSizeRef.current !== pageSize || fieldSelectorRef.current !== options?.fieldSelector || namespaceRef.current !== namespace || namespacesRef.current !== namespacesKey) {
+    if (searchRef.current !== options?.search || sortRef.current !== newSort || pageSizeRef.current !== pageSize || fieldSelectorRef.current !== options?.fieldSelector || facetRef.current !== options?.facet || namespaceRef.current !== namespace || namespacesRef.current !== namespacesKey) {
       searchRef.current = options?.search;
       sortRef.current = newSort;
       pageSizeRef.current = pageSize;
       fieldSelectorRef.current = options?.fieldSelector;
+      facetRef.current = options?.facet;
       namespaceRef.current = namespace;
       namespacesRef.current = namespacesKey;
       setCurrentPage(1);
     }
-  }, [options?.search, options?.sortBy, options?.sortOrder, pageSize, options?.fieldSelector, namespace, namespacesKey]);
+  }, [options?.search, options?.sortBy, options?.sortOrder, pageSize, options?.fieldSelector, options?.facet, namespace, namespacesKey]);
 
   const offset = (currentPage - 1) * pageSize;
 
@@ -563,6 +569,7 @@ export function useServerPaginatedResourceList<T extends KubernetesResource>(
       pageSize, offset,
       options?.search ?? '', options?.sortBy ?? '', options?.sortOrder ?? '',
       options?.fieldSelector ?? '',
+      options?.facet ?? '', options?.facets ? 'f1' : '',
       namespacesKey,
     ],
     queryFn: () => {
@@ -573,6 +580,8 @@ export function useServerPaginatedResourceList<T extends KubernetesResource>(
         sortBy: options?.sortBy || undefined,
         sortOrder: options?.sortOrder || undefined,
         fieldSelector: options?.fieldSelector || undefined,
+        facet: options?.facet || undefined,
+        facets: options?.facets || undefined,
       };
       // Apply project namespace scoping
       const projectNamespacesParam = projectNamespaces && projectNamespaces.length !== 1 ? projectNamespaces : undefined;
@@ -641,6 +650,8 @@ export function useServerPaginatedResourceList<T extends KubernetesResource>(
     dataUpdatedAt: query.dataUpdatedAt,
     refetch: query.refetch,
     total,
+    /** Per-facet counts over the whole scoped set; only when `facets: true` was requested. */
+    facetCounts: (query.data as { metadata?: { facets?: Record<string, number> } } | undefined)?.metadata?.facets,
     pagination,
     isBackendAvailable: useBackend,
   };

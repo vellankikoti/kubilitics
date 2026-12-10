@@ -16,7 +16,6 @@ import { RouteErrorBoundary } from '@/components/GlobalErrorBoundary';
 import { useSidebarAutoCollapse, useUIStore } from '@/stores/uiStore';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { RouteAnnouncer } from '@/components/a11y/RouteAnnouncer';
-import { usePrefetchResources } from '@/hooks/usePrefetchResources';
 import { useMemoryMonitor } from '@/hooks/useMemoryMonitor';
 import { ProductionBanner } from './ProductionBanner';
 import { KeyboardShortcutsOverlay } from '@/components/KeyboardShortcutsOverlay';
@@ -33,8 +32,11 @@ export function AppLayout() {
   useDocumentTitle(); // Auto-set page title from route
   // Poll cluster resources every 30s and create notifications on state changes
   // useClusterWatcher(); // Temporarily disabled — investigating hooks crash
-  // PERF: Prefetch critical K8s resources on cluster connect so every page loads instantly from cache
-  usePrefetchResources();
+  // Deliberately NO eager prefetch of resource lists on connect. The removed
+  // usePrefetchResources() listed 13 kinds (incl. full Secrets/ConfigMaps/
+  // Pods) on every connect, under a React Query key no page reads — list pages
+  // use server-paginated queries. On a large cluster that was a thundering
+  // herd of direct API walks that delayed and destabilised everything else.
   // Pipe Events Intelligence insights into the in-app notification center
   useInsightNotifications();
   // PERF Area 7: Monitor memory and trim stale caches during long sessions

@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -146,6 +147,45 @@ func TestGetConfigMapStats_InUseCorrectAcross150Items(t *testing.T) {
 	if stats.Immutable != 15 {
 		t.Errorf("Immutable = %d, want 15 (every 10th of %d)", stats.Immutable, total)
 	}
+	// Per-row usage must come from this one response (no per-item /consumers calls).
+	if len(stats.UsedBy) != 75 {
+		t.Errorf("len(UsedBy) = %d, want 75", len(stats.UsedBy))
+	}
+	if stats.UsedBy["default/cm-120"] != 1 {
+		t.Errorf("UsedBy[default/cm-120] = %d, want 1 (past the old 100-row cap)", stats.UsedBy["default/cm-120"])
+	}
+	if _, ok := stats.UsedBy["default/cm-001"]; ok {
+		t.Error("unreferenced ConfigMap must not appear in UsedBy")
+	}
+}
+
+func TestGetConfigMapStats_UsedByCountsPodsOnce(t *testing.T) {
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "a"}}
+	mk := func(name string, refs int) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "a"}}
+		for i := 0; i < refs; i++ { // same map via several volumes: still one pod
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+				Name: fmt.Sprintf("v%d", i),
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "shared"}}},
+			})
+		}
+		return p
+	}
+	// a pod in another namespace referencing "shared" must not count
+	other := mk("p-other", 1)
+	other.Namespace = "b"
+	router, clusterID := newSyncedStatsHandler(t, cm, mk("p1", 3), mk("p2", 1), other)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/clusters/"+clusterID+"/resources/configmaps/stats", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var stats ConfigMapStats
+	if err := json.NewDecoder(rec.Body).Decode(&stats); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got := stats.UsedBy["a/shared"]; got != 2 {
+		t.Errorf("UsedBy[a/shared] = %d, want 2 pods", got)
+	}
 }
 
 func TestGetSecretStats_TypeCounts(t *testing.T) {
@@ -237,5 +277,57 @@ func TestGetPodCountsByNode_FallsBackToLiveListWhenCacheUnavailable(t *testing.T
 	}
 	if counts["node-a"] != 1 {
 		t.Errorf("node-a = %d, want 1 (via live-list fallback, nil InformerManager)", counts["node-a"])
+	}
+}
+
+func TestGetServiceStats_EndpointsAndUnhealthy(t *testing.T) {
+	sel := map[string]string{"app": "x"}
+	svc := func(name string, typ corev1.ServiceType, selector map[string]string) *corev1.Service {
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "d"},
+			Spec: corev1.ServiceSpec{Type: typ, Selector: selector}}
+	}
+	ep := func(name string, ready, notReady int) *discoveryv1.EndpointSlice {
+		f := false
+		sl := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc", Namespace: "d", Labels: map[string]string{serviceNameLabel: name}}}
+		for i := 0; i < ready; i++ {
+			sl.Endpoints = append(sl.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.1"}}) // nil Ready == ready
+		}
+		for i := 0; i < notReady; i++ {
+			sl.Endpoints = append(sl.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &f}})
+		}
+		return sl
+	}
+	router, clusterID := newSyncedStatsHandler(t,
+		svc("healthy", corev1.ServiceTypeClusterIP, sel), ep("healthy", 2, 0),
+		svc("partial", corev1.ServiceTypeClusterIP, sel), ep("partial", 1, 1),
+		svc("none", corev1.ServiceTypeClusterIP, sel), ep("none", 0, 0),
+		svc("noep", corev1.ServiceTypeClusterIP, sel), // no Endpoints object at all
+		svc("external", corev1.ServiceTypeExternalName, nil),
+		svc("manual", corev1.ServiceTypeClusterIP, nil), ep("manual", 0, 0), // selector-less: not expected to have pods
+	)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/clusters/"+clusterID+"/resources/services/stats", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got ServiceStats
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if e := got.Endpoints["d/healthy"]; e.Ready != 2 || e.Total != 2 {
+		t.Errorf("healthy = %+v, want 2/2", e)
+	}
+	if e := got.Endpoints["d/partial"]; e.Ready != 1 || e.Total != 2 {
+		t.Errorf("partial = %+v, want 1/2", e)
+	}
+	want := map[string]bool{"d/partial": true, "d/none": true, "d/noep": true}
+	if len(got.Unhealthy) != len(want) {
+		t.Fatalf("unhealthy = %v, want %v", got.Unhealthy, want)
+	}
+	for _, k := range got.Unhealthy {
+		if !want[k] {
+			t.Errorf("unexpected unhealthy %q", k)
+		}
 	}
 }

@@ -108,6 +108,7 @@ export {
   getServiceAccountTokenCounts,
   getPodCountsByNode,
   getConfigMapStats,
+  getServiceStats,
   getSecretStats,
   getPVCStats,
   postDeploymentRollback,

@@ -21,6 +21,9 @@ import type { StatusPillVariant } from '@/components/list';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { useWorkloadMetricsMap } from '@/hooks/useWorkloadMetricsMap';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { toast } from '@/components/ui/sonner';
@@ -117,7 +120,7 @@ type ListView = 'flat' | 'byNamespace' | 'byOwner';
 
 export default function ReplicaSets() {
  const navigate = useNavigate();
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -147,6 +150,17 @@ export default function ReplicaSets() {
 
  const { isConnected } = useConnectionStatus();
 
+ // Full-set mode: once the whole list (up to FULL_LIST_LIMIT) has loaded, filter, sort,
+ // count and page client-side so counters, column filters, sorting and search are all
+ // correct across the CLUSTER — not just the 10 rows on screen. Server pagination remains
+ // the first-paint path and the fallback for lists too large to load whole.
+ const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<ReplicaSetResource>('replicasets', undefined, {
+   limit: FULL_LIST_LIMIT,
+   staleTime: 30_000,
+ });
+ const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
+ const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache)
  const {
    data: serverItems,
@@ -157,47 +171,46 @@ export default function ReplicaSets() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<ReplicaSetResource>('replicasets', singleSelectedNamespace, {
+   enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: searchQuery || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
+ // Counters are shimmering (not wrong) until the full set is in.
+ const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
- // Fallback: direct K8s / non-backend mode
- const { data: fallbackData, isLoading: fallbackIsLoading, isError: fallbackIsError, isFetching: fallbackIsFetching, dataUpdatedAt: fallbackDataUpdatedAt, refetch: fallbackRefetch } = useK8sResourceList<ReplicaSetResource>('replicasets', undefined, {
-   limit: 500,
-   enabled: !isBackendAvailable,
- });
 
- const data = isBackendAvailable ? null : fallbackData;
- const isLoading = isBackendAvailable ? serverIsLoading : fallbackIsLoading;
- const isError = isBackendAvailable ? serverIsError : fallbackIsError;
- const isFetching = isBackendAvailable ? serverIsFetching : fallbackIsFetching;
- const dataUpdatedAt = isBackendAvailable ? serverDataUpdatedAt : fallbackDataUpdatedAt;
- const refetch = isBackendAvailable ? serverRefetch : fallbackRefetch;
+ const data = serverMode ? null : fallbackData;
+ const isLoading = serverMode ? serverIsLoading : fallbackIsLoading;
+ const isError = serverMode ? serverIsError : fallbackIsError;
+ const isFetching = serverMode ? serverIsFetching : fallbackIsFetching;
+ const dataUpdatedAt = serverMode ? serverDataUpdatedAt : fallbackDataUpdatedAt;
+ const refetch = serverMode ? serverRefetch : fallbackRefetch;
  const deleteResource = useDeleteK8sResource('replicasets');
  const patchReplicaSet = usePatchK8sResource('replicasets');
  const createResource = useCreateK8sResource('replicasets');
 
  const rawReplicaSetItems: ReplicaSetResource[] = useMemo(() => {
-   if (isBackendAvailable) return isConnected ? serverItems : [];
+   if (serverMode) return isConnected ? serverItems : [];
    return isConnected && fallbackData ? (fallbackData.items ?? []) : [];
- }, [isBackendAvailable, serverItems, fallbackData, isConnected]);
+ }, [serverMode, serverItems, fallbackData, isConnected]);
 
  const items: ReplicaSet[] = useMemo(() => rawReplicaSetItems.map(transformResource), [rawReplicaSetItems]);
 
- const stats = useMemo(() => ({
- total: isBackendAvailable ? serverTotal : items.length,
- active: items.filter(i => i.desired > 0).length,
- scaledToZero: items.filter(i => i.desired === 0).length,
- mismatched: items.filter(i => i.ready !== i.desired).length,
- }), [items, isBackendAvailable, serverTotal]);
+
  const namespaces = useMemo(() => Array.from(new Set(items.map(i => i.namespace))).sort(), [items]);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server handled search + namespace; only apply activeOnly client-side
  return items.filter((item) => !activeOnly || item.desired > 0);
  }
@@ -207,7 +220,15 @@ export default function ReplicaSets() {
  const matchesActive = !activeOnly || item.desired > 0;
  return matchesSearch && matchesNamespace && matchesActive;
  });
- }, [isBackendAvailable, items, searchQuery, selectedNamespaces, activeOnly]);
+ }, [serverMode, items, searchQuery, selectedNamespaces, activeOnly]);
+
+ const stats = useMemo(() => ({
+ total: serverMode ? serverTotal : itemsAfterSearchAndNs.length,
+ active: itemsAfterSearchAndNs.filter(i => i.desired > 0).length,
+ scaledToZero: itemsAfterSearchAndNs.filter(i => i.desired === 0).length,
+ // Same rows the card's status filter selects (Progressing or Degraded).
+ mismatched: itemsAfterSearchAndNs.filter(i => i.status !== 'Healthy').length,
+ }), [itemsAfterSearchAndNs.length, itemsAfterSearchAndNs, serverMode, serverTotal]);
 
  const replicaSetsTableConfig: ColumnConfig<ReplicaSet>[] = useMemo(() => [
  { columnId: 'name', getValue: (i) => i.name, sortable: true, filterable: true },
@@ -247,12 +268,12 @@ export default function ReplicaSets() {
  alwaysVisible: ['name'],
  });
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, filteredItems IS the current page (server paginated)
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  const metricsEntries = useMemo(
  () => itemsOnPage.map((i) => ({ namespace: i.namespace, name: i.name })),
@@ -291,15 +312,15 @@ export default function ReplicaSets() {
  }, [listView, itemsOnPage]);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No replicasets' : undefined),
@@ -463,10 +484,10 @@ spec:
  />
 
  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
- <ListPageStatCard label="Total ReplicaSets" value={stats.total} icon={ReplicaSetIcon} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
- <ListPageStatCard label="Active" value={stats.active} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.scale?.size === 1 && columnFilters.scale.has('Active')} onClick={() => setColumnFilter('scale', new Set(['Active']))} className={cn(columnFilters.scale?.size === 1 && columnFilters.scale.has('Active') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
- <ListPageStatCard label="Scaled to Zero" value={stats.scaledToZero} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.scale?.size === 1 && columnFilters.scale.has('Scaled to zero')} onClick={() => setColumnFilter('scale', new Set(['Scaled to zero']))} className={cn(columnFilters.scale?.size === 1 && columnFilters.scale.has('Scaled to zero') && 'ring-2 ring-amber-500')} isLoading={isLoading} />
- <ListPageStatCard label="Mismatched" value={stats.mismatched} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" selected={columnFilters.status?.size === 2 && columnFilters.status?.has('Progressing') && columnFilters.status?.has('Degraded')} onClick={() => setColumnFilter('status', new Set(['Progressing', 'Degraded']))} className={cn(columnFilters.status?.size === 2 && columnFilters.status?.has('Progressing') && columnFilters.status?.has('Degraded') && 'ring-2 ring-rose-500')} isLoading={isLoading} />
+ <ListPageStatCard label="Total ReplicaSets" value={stats.total} icon={ReplicaSetIcon} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('all')} />
+ <ListPageStatCard label="Active" value={stats.active} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.scale?.size === 1 && columnFilters.scale.has('Active')} onClick={() => setColumnFilter('scale', new Set(['Active']))} className={cn(columnFilters.scale?.size === 1 && columnFilters.scale.has('Active') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} {...fc('active')} />
+ <ListPageStatCard label="Scaled to Zero" value={stats.scaledToZero} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.scale?.size === 1 && columnFilters.scale.has('Scaled to zero')} onClick={() => setColumnFilter('scale', new Set(['Scaled to zero']))} className={cn(columnFilters.scale?.size === 1 && columnFilters.scale.has('Scaled to zero') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} {...fc('scaledtozero')} />
+ <ListPageStatCard label="Mismatched" value={stats.mismatched} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" selected={columnFilters.status?.size === 2 && columnFilters.status?.has('Progressing') && columnFilters.status?.has('Degraded')} onClick={() => setColumnFilter('status', new Set(['Progressing', 'Degraded']))} className={cn(columnFilters.status?.size === 2 && columnFilters.status?.has('Progressing') && columnFilters.status?.has('Degraded') && 'ring-2 ring-rose-500')} isLoading={isLoading || statsPending} {...fc('mismatched')} />
  </div>
 
  <ResourceListTableToolbar

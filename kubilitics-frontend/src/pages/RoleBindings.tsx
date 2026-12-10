@@ -58,6 +58,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 interface Subject {
  kind: string;
@@ -149,7 +150,7 @@ export default function RoleBindings() {
  const selectedItems = multiSelect.selectedIds;
  const patchRoleBinding = usePatchK8sResource('rolebindings');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -170,6 +171,7 @@ export default function RoleBindings() {
  { columnId: 'namespace', getValue: (i) => i.namespace, sortable: true, filterable: true },
  { columnId: 'role', getValue: (i) => i.roleName, sortable: true, filterable: false },
  { columnId: 'roleKind', getValue: (i) => i.roleKind, sortable: true, filterable: true },
+ { columnId: 'hasServiceAccount', getValue: (i) => (i.hasServiceAccount ? 'Yes' : 'No'), sortable: false, filterable: true },
  { columnId: 'subjects', getValue: (i) => i.subjectsSummary, sortable: true, filterable: false },
  { columnId: 'subjectKinds', getValue: (i) => i.subjectKinds.join(', '), sortable: true, filterable: false },
  { columnId: 'subjectCount', getValue: (i) => i.subjectCount, sortable: true, filterable: false, compare: (a, b) => a.subjectCount - b.subjectCount },
@@ -355,7 +357,7 @@ export default function RoleBindings() {
  <ListPageStatCard label="Total" value={stats.total} icon={Link2} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="Binding to ClusterRoles" value={stats.bindingToClusterRoles} icon={Link2} iconColor="text-blue-500" valueClassName="text-blue-500" selected={columnFilters.roleKind?.size === 1 && columnFilters.roleKind.has('ClusterRole')} onClick={() => setColumnFilter('roleKind', new Set(['ClusterRole']))} className={cn(columnFilters.roleKind?.size === 1 && columnFilters.roleKind.has('ClusterRole') && 'ring-2 ring-blue-500')} isLoading={isLoading} />
  <ListPageStatCard label="Binding to Roles" value={stats.bindingToRoles} icon={Link2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.roleKind?.size === 1 && columnFilters.roleKind.has('Role')} onClick={() => setColumnFilter('roleKind', new Set(['Role']))} className={cn(columnFilters.roleKind?.size === 1 && columnFilters.roleKind.has('Role') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
- <ListPageStatCard label="Service Account subjects" value={stats.serviceAccountSubjects} icon={Link2} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="Service Account subjects" selected={columnFilters.hasServiceAccount?.size === 1 && columnFilters.hasServiceAccount.has('Yes')} onClick={() => setColumnFilter('hasServiceAccount', columnFilters.hasServiceAccount?.size === 1 && columnFilters.hasServiceAccount.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasServiceAccount?.size === 1 && columnFilters.hasServiceAccount.has('Yes') && 'ring-2 ring-primary')} value={stats.serviceAccountSubjects} icon={Link2} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

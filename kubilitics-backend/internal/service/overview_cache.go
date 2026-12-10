@@ -279,7 +279,48 @@ func (c *OverviewCache) StartClusterCache(ctx context.Context, clusterID string,
 	entry.mu.Unlock()
 	safego.Go("overview-cache-pod-count-reconciliation", func() { c.runPodCountReconciliation(clusterID, stopCh) })
 
+	// Flip Ready as soon as the kinds the overview is computed from have
+	// synced — not when EVERY kind has (see k8s.essentialKinds). Without this
+	// a single slow or RBAC-denied kind (Secrets, RBAC, ...) left the
+	// dashboard on its placeholder forever.
+	safego.Go("overview-cache-essential-ready", func() { c.flipReadyWhenEssentialSynced(clusterID, im, stopCh) })
+
 	return nil
+}
+
+// essentialSyncGrace is how long to wait for ALL essential kinds before
+// accepting a partial set (some denied by RBAC) as "ready enough" to show.
+const essentialSyncGrace = 20 * time.Second
+
+func (c *OverviewCache) flipReadyWhenEssentialSynced(clusterID string, im *k8s.InformerManager, stopCh <-chan struct{}) {
+	for {
+		all, any := im.WaitEssentialSynced(stopCh, essentialSyncGrace)
+		if all || any {
+			break
+		}
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+	}
+	entry, ok := c.getEntry(clusterID)
+	if !ok {
+		return
+	}
+	entry.mu.RLock()
+	current := entry.informer
+	entry.mu.RUnlock()
+	if current != im {
+		return // cluster was stopped/restarted meanwhile
+	}
+	c.reconcilePodCountsFromStore(clusterID)
+	entry.mu.Lock()
+	if entry.overview != nil {
+		entry.overview.Ready = true
+	}
+	entry.mu.Unlock()
+	c.notifyStream(clusterID)
 }
 
 // podReconcileInterval matches the informer factory's own resync period

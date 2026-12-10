@@ -54,6 +54,10 @@ type InformerManager struct {
 	// doc comment for why that distinction matters to the UI.
 	informers map[string]cache.SharedIndexInformer
 	synced    atomic.Bool // true after the MAIN factory's WaitForCacheSync succeeds
+	// started flips true in Start() once every informer has been registered in
+	// im.informers (right before the factories run). WaitEssentialSynced reads
+	// im.informers only after this, so it never races the registration phase.
+	started atomic.Bool
 	// crdFactory is a separate SharedInformerFactory for CustomResourceDefinition:
 	// apiextensions.k8s.io isn't part of kubernetes.Interface, so it needs its own
 	// clientset. nil if that clientset failed to construct — CRDs then keep using
@@ -345,6 +349,53 @@ func recoverHandler(kind string, h ResourceEventHandler) ResourceEventHandler {
 	}
 }
 
+// essentialKinds are the informers the cluster overview (counts, pod phases,
+// node/namespace totals, workload health) is actually computed from. Everything
+// else (Secrets, ConfigMaps, RBAC, ReplicaSets, CRDs...) enriches other pages
+// but must never gate the dashboard: on a large cluster, or one where the
+// user's RBAC denies list on some kind, "main factory fully synced" can take
+// minutes or never happen, leaving Cluster Health on "Loading…" forever.
+var essentialKinds = []string{"Pod", "Node", "Namespace", "Deployment", "DaemonSet", "StatefulSet"}
+
+// WaitEssentialSynced waits until the essential informers have synced.
+// It returns all=true as soon as every essential kind has synced. If timeout
+// elapses first it returns all=false and any=true when at least one essential
+// kind had synced (a partially-restricted user still gets a real, if partial,
+// dashboard instead of an endless spinner). It returns early with both false
+// if stop closes. Safe to call before Start has registered informers.
+func (im *InformerManager) WaitEssentialSynced(stop <-chan struct{}, timeout time.Duration) (all, any bool) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if im.started.Load() {
+			synced, total := 0, 0
+			for _, k := range essentialKinds {
+				inf, ok := im.informers[k]
+				if !ok {
+					continue
+				}
+				total++
+				if inf.HasSynced() {
+					synced++
+				}
+			}
+			if total > 0 && synced == total {
+				return true, true
+			}
+			any = synced > 0
+		}
+		select {
+		case <-stop:
+			return false, false
+		case <-deadline.C:
+			return false, any
+		case <-tick.C:
+		}
+	}
+}
+
 // Start starts all informers
 func (im *InformerManager) Start(ctx context.Context) error {
 	// Core resources
@@ -478,6 +529,8 @@ func (im *InformerManager) Start(ctx context.Context) error {
 			log.Printf("informer manager: could not install watch-error handler for %s: %v (watch-drop visibility degraded for this kind only)", k, err)
 		}
 	}
+
+	im.started.Store(true)
 
 	// Start all informers
 	im.factory.Start(im.stopCh)

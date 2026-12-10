@@ -168,4 +168,20 @@ describe('ConfigMaps page — stat tiles sourced from the backend aggregate', ()
     // legacy cap, is what's rendering.
     expect(await screen.findByText('149')).toBeInTheDocument();
   });
+
+  it('makes zero per-row consumers requests and takes per-row usage from usedBy', async () => {
+    mockGetConfigMapStats.mockImplementation(async () => ({
+      total: 2, large: 0, withBinary: 0, immutable: 0, inUse: 1, unused: 1,
+      usedBy: { 'default/cm-a': 7 },
+    }));
+    renderConfigMaps();
+
+    const rowA = (await screen.findByText('cm-a')).closest('tr') as HTMLElement;
+    const rowB = screen.getByText('cm-b').closest('tr') as HTMLElement;
+    // cm-a is referenced by 7 pods, cm-b by none.
+    await vi.waitFor(() => expect(rowA.textContent).toContain('7'));
+    expect(rowB.textContent).not.toContain('7');
+    // The N+1 fan-out is gone: one stats request replaces a consumers call per row.
+    expect(mockGetConfigMapConsumers).not.toHaveBeenCalled();
+  });
 });

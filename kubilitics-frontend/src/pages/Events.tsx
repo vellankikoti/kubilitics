@@ -334,7 +334,7 @@ export default function Events() {
  <ListPageStatCard label="Total" value={stats.total} icon={Bell} iconColor="text-primary" selected={!typeFilterActive} onClick={() => setColumnFilter('type', null)} className={cn(!typeFilterActive && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="Warnings" value={stats.warning} icon={AlertTriangle} iconColor="text-orange-500" valueClassName="text-orange-500" selected={typeFilterValue === 'Warning'} onClick={() => setColumnFilter('type', typeFilterValue === 'Warning' ? null : new Set(['Warning']))} className={cn(typeFilterValue === 'Warning' && 'ring-2 ring-orange-500')} isLoading={isLoading} />
  <ListPageStatCard label="Errors" value={stats.errors} icon={XCircle} iconColor="text-destructive" valueClassName="text-destructive" selected={typeFilterValue === 'Error'} onClick={() => setColumnFilter('type', typeFilterValue === 'Error' ? null : new Set(['Error']))} className={cn(typeFilterValue === 'Error' && 'ring-2 ring-destructive')} isLoading={isLoading} />
- <ListPageStatCard label="Resources Affected" value={stats.resourcesAffected} icon={Bell} iconColor="text-muted-foreground" selected={!typeFilterActive && !reasonFilterActive} onClick={() => { setColumnFilter('type', null); setColumnFilter('reason', null); }} className={cn(!typeFilterActive && !reasonFilterActive && 'ring-2 ring-primary')} isLoading={isLoading} />
+ <ListPageStatCard label="Resources Affected" value={stats.resourcesAffected} icon={Bell} iconColor="text-muted-foreground" title="Distinct objects the events refer to" isLoading={isLoading} />
  </div>
 
  <ResourceListTableToolbar

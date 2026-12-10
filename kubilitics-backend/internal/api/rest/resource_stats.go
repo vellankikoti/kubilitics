@@ -6,6 +6,7 @@ import (
 
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
@@ -76,6 +77,11 @@ type ConfigMapStats struct {
 	Immutable  int `json:"immutable"`
 	InUse      int `json:"inUse"`
 	Unused     int `json:"unused"`
+	// UsedBy maps "namespace/name" -> number of pods referencing that
+	// ConfigMap (volume, envFrom or env valueFrom). Only ConfigMaps that
+	// exist and are referenced appear. It replaces one /consumers request
+	// per row on the list page.
+	UsedBy map[string]int `json:"usedBy"`
 }
 
 const largeConfigMapOrSecretBytes = 1024 * 1024 // 1MB, matches the frontend's existing "Large" threshold
@@ -118,6 +124,26 @@ func referencedConfigMapKeys(pod *corev1.Pod) []string {
 	return keys
 }
 
+// configMapReferenceCounts returns "namespace/name" -> number of pods that
+// reference the ConfigMap (volume, envFrom or env valueFrom), one pass over pods.
+func (h *Handler) configMapReferenceCounts(r *http.Request, clusterID string) (map[string]int, error) {
+	pods, err := h.podsForStats(r, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	referenced := make(map[string]int)
+	for i := range pods {
+		seen := make(map[string]bool)
+		for _, key := range referencedConfigMapKeys(&pods[i]) {
+			if !seen[key] { // one pod counts once however many ways it references the map
+				seen[key] = true
+				referenced[key]++
+			}
+		}
+	}
+	return referenced, nil
+}
+
 // GetConfigMapStats handles GET /clusters/{clusterId}/resources/configmaps/stats
 // Replaces the frontend's previous pattern of (a) fetching every ConfigMap
 // client-side just to compute large/withBinary/immutable counts, and (b)
@@ -149,21 +175,14 @@ func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
 		}
 		configMaps = list.Items
 	}
-	pods, err := h.podsForStats(r, clusterID)
+	referenced, err := h.configMapReferenceCounts(r, clusterID)
 	if err != nil {
 		requestID := logger.FromContext(r.Context())
 		respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
 		return
 	}
 
-	referenced := make(map[string]bool)
-	for i := range pods {
-		for _, key := range referencedConfigMapKeys(&pods[i]) {
-			referenced[key] = true
-		}
-	}
-
-	stats := ConfigMapStats{Total: len(configMaps)}
+	stats := ConfigMapStats{Total: len(configMaps), UsedBy: map[string]int{}}
 	for i := range configMaps {
 		cm := &configMaps[i]
 		if configMapByteSize(cm) > largeConfigMapOrSecretBytes {
@@ -175,8 +194,9 @@ func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
 		if cm.Immutable != nil && *cm.Immutable {
 			stats.Immutable++
 		}
-		if referenced[cm.Namespace+"/"+cm.Name] {
+		if n := referenced[cm.Namespace+"/"+cm.Name]; n > 0 {
 			stats.InUse++
+			stats.UsedBy[cm.Namespace+"/"+cm.Name] = n
 		}
 	}
 	stats.Unused = stats.Total - stats.InUse
@@ -288,4 +308,114 @@ func (h *Handler) GetPVCStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respondJSON(w, http.StatusOK, stats)
+}
+
+// ServiceEndpointStat is one service's ready/total endpoint addresses.
+type ServiceEndpointStat struct {
+	Ready int `json:"ready"`
+	Total int `json:"total"`
+}
+
+// ServiceStats is the response for GET .../resources/services/stats.
+type ServiceStats struct {
+	// Endpoints maps "namespace/name" -> ready/total addresses, for every
+	// service that has an Endpoints object. Replaces one /endpoints request
+	// per row on the Services list.
+	Endpoints map[string]ServiceEndpointStat `json:"endpoints"`
+	// Unhealthy lists "namespace/name" of services that should be backed by
+	// pods (they have a selector, are not ExternalName) but have no ready
+	// address, or have at least one not-ready address.
+	Unhealthy []string `json:"unhealthy"`
+}
+
+// serviceStatsFor builds ServiceStats from the cache (or one live list when the
+// cache is cold). The error is a user-facing message plus whether the cluster
+// client itself was unavailable.
+func (h *Handler) serviceStatsFor(r *http.Request, clusterID string) (ServiceStats, int, error) {
+	im := h.clusterService.GetInformerManager(clusterID)
+	services, okS := k8s.ListTypedFromCache[corev1.Service](im, "services", "", metav1.ListOptions{})
+	eps, okE := k8s.ListTypedFromCache[discoveryv1.EndpointSlice](im, "endpointslices", "", metav1.ListOptions{})
+	if !okS || !okE {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			return ServiceStats{}, http.StatusNotFound, err
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		if !okS {
+			list, err := client.Clientset.CoreV1().Services("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				return ServiceStats{}, http.StatusInternalServerError, err
+			}
+			services = list.Items
+		}
+		if !okE {
+			list, err := client.Clientset.DiscoveryV1().EndpointSlices("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				return ServiceStats{}, http.StatusInternalServerError, err
+			}
+			eps = list.Items
+		}
+	}
+	return buildServiceStats(services, eps), http.StatusOK, nil
+}
+
+// GetServiceStats handles GET /clusters/{clusterId}/resources/services/stats
+// in a single cache pass over Services and Endpoints.
+func (h *Handler) GetServiceStats(w http.ResponseWriter, r *http.Request) {
+	clusterID := mux.Vars(r)["clusterId"]
+	if !validate.ClusterID(clusterID) {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
+		return
+	}
+	stats, code, err := h.serviceStatsFor(r, clusterID)
+	if err != nil {
+		if code == http.StatusNotFound {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, code, ErrCodeNotFound, err.Error(), requestID)
+		} else {
+			respondError(w, code, err.Error())
+		}
+		return
+	}
+	respondJSON(w, http.StatusOK, stats)
+}
+
+// serviceNameLabel ties an EndpointSlice to its Service.
+const serviceNameLabel = "kubernetes.io/service-name"
+
+// buildServiceStats derives per-service ready/total endpoint counts from
+// EndpointSlices (the supported API; core/v1 Endpoints is deprecated since
+// 1.33). An endpoint is ready unless conditions.ready is explicitly false
+// (nil means "unknown", which the API defines as ready).
+func buildServiceStats(services []corev1.Service, slices []discoveryv1.EndpointSlice) ServiceStats {
+	out := ServiceStats{Endpoints: make(map[string]ServiceEndpointStat), Unhealthy: []string{}}
+	for i := range slices {
+		svcName := slices[i].Labels[serviceNameLabel]
+		if svcName == "" {
+			continue
+		}
+		key := slices[i].Namespace + "/" + svcName
+		st := out.Endpoints[key]
+		for _, ep := range slices[i].Endpoints {
+			st.Total++
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				st.Ready++
+			}
+		}
+		out.Endpoints[key] = st
+	}
+	for i := range services {
+		svc := &services[i]
+		if svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Selector) == 0 {
+			continue // not pod-backed: no endpoints are expected
+		}
+		key := svc.Namespace + "/" + svc.Name
+		st := out.Endpoints[key] // zero value when no Endpoints object exists
+		if st.Ready == 0 || st.Total > st.Ready {
+			out.Unhealthy = append(out.Unhealthy, key)
+		}
+	}
+	return out
 }

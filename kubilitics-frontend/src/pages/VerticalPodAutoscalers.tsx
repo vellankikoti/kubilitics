@@ -54,6 +54,7 @@ import {
 } from '@/components/list';
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getDetailPath } from '@/utils/resourceKindMapper';
 import { useMultiSelect } from '@/hooks/useMultiSelect';
@@ -141,7 +142,7 @@ export default function VerticalPodAutoscalers() {
  const selectedItems = multiSelect.selectedIds;
  const patchResource = usePatchK8sResource('verticalpodautoscalers');
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
  const [listView, setListView] = useState<'flat' | 'byNamespace'>('flat');
  const [showTableFilters, setShowTableFilters] = useState(false);
@@ -160,6 +161,7 @@ export default function VerticalPodAutoscalers() {
  { columnId: 'namespace', getValue: (i) => i.namespace, sortable: true, filterable: true },
  { columnId: 'target', getValue: (i) => `${i.targetKind}/${i.targetName}`, sortable: true, filterable: false },
  { columnId: 'updateMode', getValue: (i) => i.updateMode, sortable: true, filterable: true },
+ { columnId: 'hasRecommendation', getValue: (i) => (i.hasRecommendation ? 'Yes' : 'No'), sortable: false, filterable: true },
  { columnId: 'cpuRec', getValue: (i) => i.cpuTarget, sortable: true, filterable: false },
  { columnId: 'memoryRec', getValue: (i) => i.memoryTarget, sortable: true, filterable: false },
  {
@@ -321,7 +323,7 @@ export default function VerticalPodAutoscalers() {
  <ListPageStatCard label="Total" value={stats.total} icon={Scale} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
  <ListPageStatCard label="Auto Mode" value={stats.autoMode} icon={Scale} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.updateMode?.size === 1 && columnFilters.updateMode.has('Auto')} onClick={() => setColumnFilter('updateMode', new Set(['Auto']))} className={cn(columnFilters.updateMode?.size === 1 && columnFilters.updateMode.has('Auto') && 'ring-2 ring-emerald-500')} isLoading={isLoading} />
  <ListPageStatCard label="Off Mode" value={stats.offMode} icon={Scale} iconColor="text-muted-foreground" selected={columnFilters.updateMode?.size === 1 && columnFilters.updateMode.has('Off')} onClick={() => setColumnFilter('updateMode', new Set(['Off']))} className={cn(columnFilters.updateMode?.size === 1 && columnFilters.updateMode.has('Off') && 'ring-2 ring-muted-foreground')} isLoading={isLoading} />
- <ListPageStatCard label="With Recommendations" value={stats.withRecommendations} icon={Scale} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading} />
+ <ListPageStatCard label="With Recommendations" selected={columnFilters.hasRecommendation?.size === 1 && columnFilters.hasRecommendation.has('Yes')} onClick={() => setColumnFilter('hasRecommendation', columnFilters.hasRecommendation?.size === 1 && columnFilters.hasRecommendation.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasRecommendation?.size === 1 && columnFilters.hasRecommendation.has('Yes') && 'ring-2 ring-primary')} value={stats.withRecommendations} icon={Scale} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading} />
  </div>
 
  <BulkActionBar

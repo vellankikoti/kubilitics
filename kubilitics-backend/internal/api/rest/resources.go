@@ -316,11 +316,27 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 	var list *unstructured.UnstructuredList
 	cacheHit := false
 	var cacheTotal int64 = -1 // -1 means not set from cache
+	listTruncated := false    // direct-API fallback hit maxFallbackItems
 
 	// Effective limit for cache reads (higher cap — reads are sub-millisecond, in-memory)
 	cacheLimit := int(requestedLimit)
 	if cacheLimit > maxLimitCache {
 		cacheLimit = maxLimitCache
+	}
+
+	// Server-side facets (card counts + card filter) need the WHOLE scoped set
+	// before paging, so retrieve everything and page after facet filtering.
+	facetID := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("facet")))
+	wantFacetCounts := r.URL.Query().Get("facets") == "1"
+	facetMode := (facetID != "" || wantFacetCounts) && len(facetsForKind(kind)) > 0
+	if facetID != "" && len(facetsForKind(kind)) == 0 {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Unknown facet for kind", requestID)
+		return
+	}
+	pageOffset, pageLimit := offset, cacheLimit
+	if facetMode {
+		offset, cacheLimit = 0, 0
 	}
 
 	// PERF: Try informer cache first (Lens/Headlamp model).
@@ -396,6 +412,60 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Cache", "MISS")
 		if hasNamespacesParam && len(nsList) == 0 {
 			list = &unstructured.UnstructuredList{Items: nil}
+		} else if opts.Continue == "" {
+			// Direct-API fallback for a list the informer cache could not serve.
+			// It must honor search / offset / sort and report the REAL total,
+			// exactly like the cache path — otherwise large clusters show
+			// "Total 10", unrelated rows for a name search, a repeated first
+			// page, and lists silently capped at 500 (user report 2026-12-10).
+			// Walk the API server's own pagination to completion (bounded),
+			// then filter/sort/page in memory.
+			namespaces := nsList
+			if len(namespaces) == 0 {
+				namespaces = []string{namespace}
+			}
+			var all []unstructured.Unstructured
+			resourceVersion := ""
+			anyTruncated := false
+			lister := func(ctx context.Context, ns string, o metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				return client.ListResources(ctx, kind, ns, o)
+			}
+			for _, ns := range namespaces {
+				part, rv, truncated, lerr := listAllPages(r.Context(), lister, ns, opts, maxFallbackItems-len(all))
+				if lerr != nil {
+					if len(namespaces) == 1 {
+						err = lerr // falls through to the shared single-list error handling below
+						break
+					}
+					requestID := logger.FromContext(r.Context())
+					if errors.Is(lerr, k8s.ErrCircuitOpen) {
+						w.Header().Set("Retry-After", "30")
+						respondErrorWithCode(w, http.StatusServiceUnavailable, ErrCodeCircuitBreaker, "Cluster API is temporarily unavailable due to repeated failures. Circuit breaker is open. Please retry after 30 seconds.", requestID)
+						return
+					}
+					if errors.Is(lerr, context.DeadlineExceeded) {
+						respondTimeout(w, r, http.StatusGatewayTimeout, ErrCodeTimeout, "ListResources", clusterID, "Request to Kubernetes API timed out. The cluster may be slow or overloaded. Try again or use a more specific query with namespace or label selectors.")
+						return
+					}
+					if apierrors.IsNotFound(lerr) || apierrors.IsForbidden(lerr) {
+						continue
+					}
+					respondErrorWithCode(w, http.StatusInternalServerError, ErrCodeInternalError, lerr.Error(), requestID)
+					return
+				}
+				if resourceVersion == "" {
+					resourceVersion = rv
+				}
+				all = append(all, part...)
+				anyTruncated = anyTruncated || truncated
+			}
+			if err == nil {
+				page, total := applyListQuery(all, search, sortBy, sortOrder, offset, cacheLimit)
+				list = &unstructured.UnstructuredList{Items: page}
+				list.SetResourceVersion(resourceVersion)
+				cacheTotal = total
+				listTruncated = anyTruncated
+			}
 		} else if len(nsList) > 0 {
 			// Multi-namespace: list per namespace and merge.
 			perNsLimit := opts.Limit
@@ -477,6 +547,42 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var facetCounts map[string]int
+	if facetMode {
+		fctx := &facetCtx{}
+		if facetNeedsServices(kind) {
+			if st, _, ferr := h.serviceStatsFor(r, clusterID); ferr == nil {
+				fctx.unhealthyServices = make(map[string]bool, len(st.Unhealthy))
+				for _, k := range st.Unhealthy {
+					fctx.unhealthyServices[k] = true
+				}
+			}
+		}
+		if facetNeedsConfigMaps(kind) {
+			if used, ferr := h.configMapReferenceCounts(r, clusterID); ferr == nil {
+				fctx.configMapUsedBy = used
+			}
+		}
+		filtered, counts, ok := applyFacets(kind, list.Items, facetID, wantFacetCounts, fctx)
+		if !ok {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Unknown facet", requestID)
+			return
+		}
+		facetCounts = counts
+		cacheTotal = int64(len(filtered))
+		offset = pageOffset
+		if offset >= len(filtered) {
+			filtered = []unstructured.Unstructured{}
+		} else {
+			filtered = filtered[offset:]
+		}
+		if pageLimit > 0 && len(filtered) > pageLimit {
+			filtered = filtered[:pageLimit]
+		}
+		list.Items = filtered
+	}
+
 	// BE-FUNC-002: Return pagination metadata: items + metadata with continue token and total
 	itemsRaw := listItemsToRaw(list.Items)
 	if redact.IsSecretKind(kind) {
@@ -502,9 +608,16 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 		"resourceVersion": list.GetResourceVersion(),
 		"total":           total,
 	}
-	if cacheHit {
-		// Expose offset in cache responses so clients can implement page navigation
+	if cacheHit || cacheTotal >= 0 {
+		// Expose offset so clients can implement page navigation
 		meta["offset"] = offset
+	}
+	if facetCounts != nil {
+		meta["facets"] = facetCounts
+	}
+	if listTruncated {
+		// The set was larger than maxFallbackItems; total is a lower bound.
+		meta["truncated"] = true
 	}
 	if len(nsList) == 0 && !cacheHit {
 		meta["continue"] = list.GetContinue()

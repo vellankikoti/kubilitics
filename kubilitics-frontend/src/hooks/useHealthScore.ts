@@ -37,6 +37,13 @@ export interface HealthScore {
    * partial failure still yields a valid degraded-but-real score via the
    * existing overview→direct-K8s fallback chain, so that case is NOT an error. */
   isError: boolean;
+  /**
+   * True when the backend overview is still warming up (placeholder, not
+   * ready) and this score was instead computed directly from the live pod and
+   * node lists. A real number now beats an endless "Loading…" spinner; the UI
+   * labels it as an estimate until the full health engine is ready.
+   */
+  isEstimate?: boolean;
 }
 
 function isNodeReady(node: { status?: { conditions?: Array<{ type: string; status: string }> } }): boolean {
@@ -87,7 +94,7 @@ export function useHealthScore(): HealthScore {
   });
   const nodesList = useK8sResourceList('nodes', undefined, {
     enabled: podsEnabled,
-    limit: 500,
+    limit: 5000, // one shared cached request with the capacity card and tiles
     staleTime: 60_000,
   });
 
@@ -110,6 +117,11 @@ export function useHealthScore(): HealthScore {
   // response or a non-overview-backed path has `ready` as `undefined`,
   // which must NOT be treated the same as a confirmed "still warming up."
   const overviewNotReady = usingBackendHealthPath && overviewQuery.data?.ready === false;
+  // While the overview warms up we already hold live pod + node lists (the
+  // Capacity card renders from the same data). Use them rather than blocking
+  // the headline card on a spinner for minutes on a large cluster.
+  const directDataReady = !!podsList.data && !!nodesList.data;
+  const estimateWhileWarming = overviewNotReady && directDataReady;
   // 'connecting'/'unknown' are legitimately "still figuring this out," not
   // an error — treat the same as loading. 'unreachable'/'error' are
   // handled by ClusterHealthWidget's own separate reachability gate
@@ -123,10 +135,10 @@ export function useHealthScore(): HealthScore {
     && ((isBackendConfigured && overviewQuery.isLoading && !overviewQuery.data)
       && (podsList.isLoading && !podsList.data)
       && (nodesList.isLoading && !nodesList.data)
-      || overviewNotReady
+      || (overviewNotReady && !directDataReady)
       || canonicalNotYetConnected);
   const isError = !!activeCluster
-    && !usingBackendHealthPath
+    && (!usingBackendHealthPath || estimateWhileWarming)
     && (podsList.isError || nodesList.isError);
 
   const core = useMemo(() => {
@@ -141,7 +153,7 @@ export function useHealthScore(): HealthScore {
       };
     }
 
-    if (isBackendConfigured && overviewQuery.data?.health) {
+    if (isBackendConfigured && overviewQuery.data?.health && !estimateWhileWarming) {
       // Use backend's enterprise health scoring — already cached by Dashboard.
       // Gated on `overviewQuery.data?.health` (not just `.data`): a backend
       // overview response can be a real 200 that omits `health` (e.g. a
@@ -273,7 +285,8 @@ export function useHealthScore(): HealthScore {
     podsList.data?.items,
     nodesList.data?.items,
     eventsQuery.data,
+    estimateWhileWarming,
   ]);
 
-  return { ...core, isLoading, isError };
+  return { ...core, isLoading, isError, isEstimate: estimateWhileWarming };
 }

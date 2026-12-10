@@ -56,6 +56,7 @@ import {
 import { useTableFiltersAndSort, type ColumnConfig } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
 
 interface LeaseResource extends KubernetesResource {
  spec?: {
@@ -155,7 +156,7 @@ export default function Leases() {
  const multiSelect = useMultiSelect();
  const selectedItems = multiSelect.selectedIds;
  const [showCreator, setShowCreator] = useState(false);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
  const [selectedNamespaces, setSelectedNamespaces] = useNamespaceFilter();
@@ -202,7 +203,7 @@ export default function Leases() {
 
  const stats = useMemo(() => {
  const total = items.length;
- const held = items.filter((i) => i.isHeld).length;
+ const held = items.filter((i) => i.isHeld && !i.isExpired).length; // same rule as the leaseState column
  const expired = items.filter((i) => i.isExpired).length;
  const leaderElection = items.filter((i) => i.leaseType === 'Leader election').length;
  return { total, held, expired, leaderElection };
@@ -347,10 +348,10 @@ export default function Leases() {
  />
 
  <div className={cn('grid grid-cols-2 sm:grid-cols-4 gap-4', !isConnected && 'opacity-60')}>
- <ListPageStatCard label="Total Leases" value={stats.total} icon={Activity} iconColor="text-primary" isLoading={isLoading} />
- <ListPageStatCard label="Held" value={stats.held} icon={Activity} iconColor="text-emerald-600" isLoading={isLoading} />
- <ListPageStatCard label="Expired" value={stats.expired} icon={Activity} iconColor="text-rose-600" isLoading={isLoading} />
- <ListPageStatCard label="Leader Election" value={stats.leaderElection} icon={Activity} iconColor="text-muted-foreground" isLoading={isLoading} />
+ <ListPageStatCard label="Total Leases" value={stats.total} icon={Activity} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading} />
+ <ListPageStatCard label="Held" selected={columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Held')} onClick={() => setColumnFilter('leaseState', columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Held') ? null : new Set(['Held']))} className={cn(columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Held') && 'ring-2 ring-primary')} value={stats.held} icon={Activity} iconColor="text-emerald-600" isLoading={isLoading} />
+ <ListPageStatCard label="Expired" selected={columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Expired')} onClick={() => setColumnFilter('leaseState', columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Expired') ? null : new Set(['Expired']))} className={cn(columnFilters.leaseState?.size === 1 && columnFilters.leaseState.has('Expired') && 'ring-2 ring-primary')} value={stats.expired} icon={Activity} iconColor="text-rose-600" isLoading={isLoading} />
+ <ListPageStatCard label="Leader Election" selected={columnFilters.leaseType?.size === 1 && columnFilters.leaseType.has('Leader election')} onClick={() => setColumnFilter('leaseType', columnFilters.leaseType?.size === 1 && columnFilters.leaseType.has('Leader election') ? null : new Set(['Leader election']))} className={cn(columnFilters.leaseType?.size === 1 && columnFilters.leaseType.has('Leader election') && 'ring-2 ring-primary')} value={stats.leaderElection} icon={Activity} iconColor="text-muted-foreground" isLoading={isLoading} />
  </div>
 
  {/* Bulk Actions Bar */}

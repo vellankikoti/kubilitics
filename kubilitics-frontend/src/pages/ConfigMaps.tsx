@@ -43,10 +43,13 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQueries, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, ListPagination, PAGE_SIZE_OPTIONS, ListPageStatCard, ListPageHeader, TableColumnHeaderWithFilterAndSort, TableFilterCell, resourceTableRowClassName, ROW_MOTION, AgeCell, TableEmptyState, ListPageLoadingShell, TableErrorState, CopyNameDropdownItem, ResourceListTableToolbar, NamespaceBadge, StatusPill, ListSearchInput, NamespaceFilter } from '@/components/list';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
+import { useListSearchState } from '@/hooks/useListSearchState';
+import { FULL_LIST_LIMIT } from '@/lib/listLimits';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { ConfigMapIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -57,7 +60,7 @@ import { resourceToYaml } from '@/hooks/useK8sResourceDetail';
 import { useConnectionStatus } from '@/hooks/useConnectionStatus';
 import { useBackendConfigStore, getEffectiveBackendBaseUrl } from '@/stores/backendConfigStore';
 import { useActiveCluster } from '@/stores/clusterPresenceStore';
-import { getConfigMapConsumers, getConfigMapStats } from '@/services/backendApiClient';
+import { getConfigMapStats } from '@/services/backendApiClient';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { DeleteConfirmDialog, BulkActionBar, executeBulkOperation } from '@/components/resources';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -159,7 +162,7 @@ export default function ConfigMaps() {
  const patchCmResource = usePatchK8sResource('configmaps');
  const [showCreateWizard, setShowCreateWizard] = useState(false);
  const [cloneInitialYaml, setCloneInitialYaml] = useState<string | null>(null);
- const [searchQuery, setSearchQuery] = useState('');
+ const [searchQuery, setSearchQuery] = useListSearchState();
  const debouncedSearch = useDebouncedValue(searchQuery, 250);
  // Standard list-page namespace-filter pattern (src/hooks/useNamespaceFilter.ts) —
  // multi-select, URL-persisted so it survives navigating away and back.
@@ -182,6 +185,12 @@ export default function ConfigMaps() {
  });
  const singleSelectedNamespaceForFetch = selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined;
 
+ // Full-set mode: `data.allItems` already holds the whole list (FULL_LIST_LIMIT). When it is complete,
+ // filter/sort/count/page client-side so the stat cards, column filters and search act on the CLUSTER —
+ // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
+ const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
+ const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -193,21 +202,28 @@ export default function ConfigMaps() {
    refetch: rowsServerRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sConfigMap>('configmaps', singleSelectedNamespaceForFetch, {
+   enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
+   namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
    sortOrder: serverSort.sortOrder,
  });
- const isLoading = isBackendAvailable ? rowsServerIsLoading : statsIsLoading;
- const isError = isBackendAvailable ? rowsServerIsError : statsIsError;
- const isFetching = isBackendAvailable ? rowsServerIsFetching : false;
- const dataUpdatedAt = isBackendAvailable ? rowsServerDataUpdatedAt : undefined;
- const refetch = () => { statsRefetch(); if (isBackendAvailable) rowsServerRefetch(); };
+ const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
+ const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
+ const isError = serverMode ? rowsServerIsError : statsIsError;
+ const isFetching = serverMode ? rowsServerIsFetching : false;
+ const dataUpdatedAt = serverMode ? rowsServerDataUpdatedAt : undefined;
+ const refetch = () => { statsRefetch(); if (serverMode) rowsServerRefetch(); };
  const rowItems: K8sConfigMap[] = useMemo(() => {
-   return isBackendAvailable && isConnected ? serverItems : [];
- }, [isBackendAvailable, serverItems, isConnected]);
+   return serverMode && isConnected ? serverItems : [];
+ }, [serverMode, serverItems, isConnected]);
 
  const allItems = useMemo(() => (data?.allItems ?? []) as K8sConfigMap[], [data?.allItems]);
  const items: ConfigMap[] = useMemo(() => (isConnected ? allItems.map(mapConfigMap) : []), [isConnected, allItems]);
@@ -234,35 +250,11 @@ export default function ConfigMaps() {
  unused: configMapStatsQuery.data?.unused ?? 0,
  }), [configMapStatsQuery.data]);
 
- // Per-row "In Use"/"Unused" badge (the 'usage' table column, filterable)
- // still needs a per-ConfigMap answer, not just a cluster-wide count, so it
- // keeps the existing per-item consumers lookup below — same known
- // first-100 limitation as before this fix (narrower blast radius than the
- // stat tiles: a wrong per-row badge past item 100 in the full list, not a
- // wrong cluster-wide number). Left as a follow-up; the stat tiles above
- // are the number users actually scan first and are now always correct.
- const allItemsMapped = useMemo(() => (isConnected ? (allItems as K8sConfigMap[]).map(mapConfigMap) : []), [isConnected, allItems]);
- const allConsumersQueries = useQueries({
- queries: allItemsMapped.slice(0, 100).map((cm) => ({
- queryKey: ['configmap-consumers-stats', clusterId, cm.namespace, cm.name],
- queryFn: () => getConfigMapConsumers(backendBaseUrl!, clusterId!, cm.namespace, cm.name),
- enabled: !!(isBackendConfigured && clusterId && cm.name && cm.namespace),
- staleTime: 120_000,
- })),
- });
- const { inUseKeys } = useMemo(() => {
- const keys = new Set<string>();
- allConsumersQueries.forEach((q, i) => {
- if (q.data && allItemsMapped[i]) {
- const c = q.data;
- const total = (c.pods?.length ?? 0) + (c.deployments?.length ?? 0) + (c.statefulSets?.length ?? 0) + (c.daemonSets?.length ?? 0) + (c.jobs?.length ?? 0) + (c.cronJobs?.length ?? 0);
- if (total > 0) {
- keys.add(`${allItemsMapped[i].namespace}/${allItemsMapped[i].name}`);
- }
- }
- });
- return { inUseKeys: keys };
- }, [allConsumersQueries, allItemsMapped]);
+ // Per-row usage (the filterable 'usage' column and the "Used by" count)
+ // comes from the same single stats response as the tiles: `usedBy` maps
+ // "namespace/name" -> pods referencing it. No per-row consumers requests.
+ const usedByMap = configMapStatsQuery.data?.usedBy;
+ const inUseKeys = useMemo(() => new Set(Object.keys(usedByMap ?? {})), [usedByMap]);
 
  const namespaces = useMemo(() => Array.from(new Set(items.map((i) => i.namespace))).sort(), [items]);
 
@@ -285,7 +277,7 @@ export default function ConfigMaps() {
  }, []);
 
  const itemsAfterSearchAndNs = useMemo(() => {
- if (isBackendAvailable) {
+ if (serverMode) {
  // Server already handled search + single-namespace filter.
  return rowItems.map(mapConfigMap);
  }
@@ -297,7 +289,7 @@ export default function ConfigMaps() {
  const matchesNamespace = selectedNamespaces.size === 0 || selectedNamespaces.has(item.namespace);
  return matchesSearch && matchesNamespace;
  });
- }, [isBackendAvailable, rowItems, items, debouncedSearch, selectedNamespaces]);
+ }, [serverMode, rowItems, items, debouncedSearch, selectedNamespaces]);
 
  const tableConfig: ColumnConfig<ConfigMap>[] = useMemo(
  () => [
@@ -371,50 +363,34 @@ export default function ConfigMaps() {
  });
  }, [filteredItems, items]);
 
- const totalFiltered = isBackendAvailable ? serverTotal : filteredItems.length;
+ const totalFiltered = serverMode ? serverTotal : filteredItems.length;
  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
  const safePageIndex = Math.min(pageIndex, totalPages - 1);
  const start = safePageIndex * pageSize;
  // In backend mode, server returns the correct page; filteredItems IS the current page.
- const itemsOnPage = isBackendAvailable ? filteredItems : filteredItems.slice(start, start + pageSize);
+ const itemsOnPage = serverMode ? filteredItems : filteredItems.slice(start, start + pageSize);
 
  useEffect(() => {
- if (!isBackendAvailable && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
- }, [isBackendAvailable, safePageIndex, pageIndex]);
+ if (!serverMode && safePageIndex !== pageIndex) setPageIndex(safePageIndex);
+ }, [serverMode, safePageIndex, pageIndex]);
 
- const consumersQueries = useQueries({
- queries: itemsOnPage.map((cm) => ({
- queryKey: ['configmap-consumers', clusterId, cm.namespace, cm.name],
- queryFn: () => getConfigMapConsumers(backendBaseUrl!, clusterId!, cm.namespace, cm.name),
- enabled: !!(isBackendConfigured && clusterId && cm.name && cm.namespace),
- staleTime: 60_000,
- })),
- });
+ // Pods using each ConfigMap on this page; undefined until stats arrive.
  const consumersCountByKey = useMemo(() => {
  const m: Record<string, number> = {};
- consumersQueries.forEach((q, i) => {
- if (q.data && itemsOnPage[i]) {
- const c = q.data;
- const total =
- (c.pods?.length ?? 0) +
- (c.deployments?.length ?? 0) +
- (c.statefulSets?.length ?? 0) +
- (c.daemonSets?.length ?? 0) +
- (c.jobs?.length ?? 0) +
- (c.cronJobs?.length ?? 0);
- const key = `${itemsOnPage[i].namespace}/${itemsOnPage[i].name}`;
- m[key] = total;
- }
+ if (!usedByMap) return m;
+ itemsOnPage.forEach((cm) => {
+ const key = `${cm.namespace}/${cm.name}`;
+ m[key] = usedByMap[key] ?? 0;
  });
  return m;
- }, [consumersQueries, itemsOnPage]);
+ }, [usedByMap, itemsOnPage]);
 
  const handlePageSizeChange = (size: number) => {
  setPageSize(size);
  setPageIndex(0);
  };
 
- const pagination = isBackendAvailable
+ const pagination = serverMode
  ? {
  ...serverPagination,
  rangeLabel: serverPagination.rangeLabel ?? (serverTotal === 0 ? 'No configmaps' : undefined),
@@ -593,8 +569,7 @@ data: {}
  selected={!hasActiveFilters}
  onClick={clearAllFilters}
  className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('all')} />
  <ListPageStatCard
  label="In Use"
  value={statsWithUsage.inUse}
@@ -604,8 +579,7 @@ data: {}
  selected={columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use')}
  onClick={() => { if (columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use')) setColumnFilter('usage', null); else setColumnFilter('usage', new Set(['In Use'])); }}
  className={cn(columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use') && 'ring-2 ring-emerald-500')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('inuse')} />
  <ListPageStatCard
  label="Unused"
  value={statsWithUsage.unused}
@@ -614,8 +588,7 @@ data: {}
  selected={columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused')}
  onClick={() => { if (columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused')) setColumnFilter('usage', null); else setColumnFilter('usage', new Set(['Unused'])); }}
  className={cn(columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused') && 'ring-2 ring-primary')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('unused')} />
  <ListPageStatCard
  label="Large (>1MB)"
  value={statsWithUsage.large}
@@ -625,8 +598,7 @@ data: {}
  selected={columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes')}
  onClick={() => { if (columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes')) setColumnFilter('isLarge', null); else setColumnFilter('isLarge', new Set(['Yes'])); }}
  className={cn(columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes') && 'ring-2 ring-amber-600')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('large')} />
  </div>
 
  <BulkActionBar
@@ -833,7 +805,7 @@ data: {}
  <span className="font-mono text-sm">{usedByCount}</span>
  </TooltipTrigger>
  <TooltipContent>
- <p className="text-xs">{usedByCount} workload(s) use this ConfigMap</p>
+ <p className="text-xs">{usedByCount} pod(s) use this ConfigMap</p>
  </TooltipContent>
  </Tooltip>
  ) : (
