@@ -23,7 +23,7 @@ import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, t
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useWorkloadMetricsMap } from '@/hooks/useWorkloadMetricsMap';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
@@ -186,6 +186,7 @@ export default function DaemonSets() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -197,9 +198,12 @@ export default function DaemonSets() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<DaemonSetResource>('daemonsets', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -207,6 +211,7 @@ export default function DaemonSets() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  // Counters are shimmering (not wrong) until the full set is in.
  const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
@@ -508,13 +513,12 @@ spec:
  ) : undefined}
  />
 
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size && !columnFilters.isUpdating?.size} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', null); }} className={cn(!columnFilters.status?.size && !columnFilters.isUpdating?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Healthy'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Progressing'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Not Ready" value={stats.notReady} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Degraded'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" selected={columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes')} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', new Set(['Yes'])); }} className={cn(columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes') && 'ring-2 ring-purple-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Total" value={stats.total} icon={DaemonSetIcon as unknown as React.ComponentType} iconColor="text-primary" selected={!columnFilters.status?.size && !columnFilters.isUpdating?.size} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', null); }} className={cn(!columnFilters.status?.size && !columnFilters.isUpdating?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('all')} />
+ <ListPageStatCard label="Fully Deployed" value={stats.fullyDeployed} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Healthy'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} {...fc('healthy')} />
+ <ListPageStatCard label="Partially Deployed" value={stats.partiallyDeployed} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Progressing'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} {...fc('progressing')} />
+ <ListPageStatCard label="Not Ready" value={stats.notReady} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { setColumnFilter('isUpdating', null); setColumnFilter('status', new Set(['Degraded'])); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} isLoading={isLoading || statsPending} {...fc('degraded')} />
+ <ListPageStatCard label="Updating" value={stats.updating} icon={History} iconColor="text-purple-500" valueClassName="text-purple-600" selected={columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes')} onClick={() => { setColumnFilter('status', null); setColumnFilter('isUpdating', new Set(['Yes'])); }} className={cn(columnFilters.isUpdating?.size === 1 && columnFilters.isUpdating.has('Yes') && 'ring-2 ring-purple-500')} isLoading={isLoading || statsPending} {...fc('updating')} />
  <ListPageStatCard label="Node Coverage" value={stats.nodeCoverageAvg + '%'} icon={Gauge} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} />
  </div>
 

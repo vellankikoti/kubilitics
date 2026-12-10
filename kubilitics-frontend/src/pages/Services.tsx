@@ -59,7 +59,7 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { ServiceIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
@@ -256,6 +256,7 @@ export default function Services() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -267,9 +268,12 @@ export default function Services() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<ServiceResource>('services', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -277,6 +281,7 @@ export default function Services() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  // Counters are shimmering (not wrong) until the full set is in.
  const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
@@ -607,14 +612,13 @@ spec:
  />
 
  {/* Stats Cards */}
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-6 gap-4">
- <ListPageStatCard size="sm" label="Total Services" value={stats.total} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard size="sm" label="ClusterIP" value={stats.clusterIP} valueClassName="text-blue-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP')} onClick={() => setColumnFilter('type', new Set(['ClusterIP']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard size="sm" label="NodePort" value={stats.nodePort} valueClassName="text-orange-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('NodePort')} onClick={() => setColumnFilter('type', new Set(['NodePort']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('NodePort') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard size="sm" label="LoadBalancer" value={stats.loadBalancer} valueClassName="text-green-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('LoadBalancer')} onClick={() => setColumnFilter('type', new Set(['LoadBalancer']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('LoadBalancer') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard size="sm" label="ExternalName" value={stats.externalName} valueClassName="text-purple-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('ExternalName')} onClick={() => setColumnFilter('type', new Set(['ExternalName']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('ExternalName') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard size="sm" label="Unhealthy Endpoints" value={stats.unhealthyEndpoints} valueClassName="text-rose-600" selected={columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes')} onClick={() => { if (columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes')) setColumnFilter('hasUnhealthyEndpoints', null); else setColumnFilter('hasUnhealthyEndpoints', new Set(['Yes'])); }} className={cn(columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes') && 'ring-2 ring-destructive')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard size="sm" label="Total Services" value={stats.total} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('all')} />
+ <ListPageStatCard size="sm" label="ClusterIP" value={stats.clusterIP} valueClassName="text-blue-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP')} onClick={() => setColumnFilter('type', new Set(['ClusterIP']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('ClusterIP') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('clusterip')} />
+ <ListPageStatCard size="sm" label="NodePort" value={stats.nodePort} valueClassName="text-orange-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('NodePort')} onClick={() => setColumnFilter('type', new Set(['NodePort']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('NodePort') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('nodeport')} />
+ <ListPageStatCard size="sm" label="LoadBalancer" value={stats.loadBalancer} valueClassName="text-green-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('LoadBalancer')} onClick={() => setColumnFilter('type', new Set(['LoadBalancer']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('LoadBalancer') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('loadbalancer')} />
+ <ListPageStatCard size="sm" label="ExternalName" value={stats.externalName} valueClassName="text-purple-600" selected={columnFilters.type?.size === 1 && columnFilters.type?.has('ExternalName')} onClick={() => setColumnFilter('type', new Set(['ExternalName']))} className={cn(columnFilters.type?.size === 1 && columnFilters.type?.has('ExternalName') && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('externalname')} />
+ <ListPageStatCard size="sm" label="Unhealthy Endpoints" value={stats.unhealthyEndpoints} valueClassName="text-rose-600" selected={columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes')} onClick={() => { if (columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes')) setColumnFilter('hasUnhealthyEndpoints', null); else setColumnFilter('hasUnhealthyEndpoints', new Set(['Yes'])); }} className={cn(columnFilters.hasUnhealthyEndpoints?.size === 1 && columnFilters.hasUnhealthyEndpoints?.has('Yes') && 'ring-2 ring-destructive')} isLoading={isLoading || statsPending} {...fc('unhealthyendpoints')} />
  </div>
 
  <ResourceListTableToolbar

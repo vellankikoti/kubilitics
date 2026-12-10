@@ -48,6 +48,10 @@ export interface ResourceListParams {
   sortOrder?: 'asc' | 'desc';
   /** Offset-based pagination offset (0-indexed). Requires informer cache. */
   offset?: number;
+  /** Server-side card filter id (kind-specific, e.g. pods: running|succeeded|pending|failed). */
+  facet?: string;
+  /** Ask for metadata.facets: counts of every facet over the whole scoped set (plus `all`). */
+  facets?: boolean;
   /**
    * LOADING-2 (docs/PRODUCTION-RELIABILITY-AUDIT.md): React Query's per-query
    * cancellation signal, forwarded to backendRequest so an unmounted/stale query
@@ -82,6 +86,8 @@ export async function listResources(
   if (params?.sortBy) search.set('sortBy', params.sortBy);
   if (params?.sortOrder) search.set('sortOrder', params.sortOrder);
   if (params?.offset !== undefined) search.set('offset', String(params.offset));
+  if (params?.facet) search.set('facet', params.facet);
+  if (params?.facets) search.set('facets', '1');
   const query = search.toString();
   const path = `clusters/${encodeURIComponent(clusterId)}/resources/${encodeURIComponent(kind)}${query ? `?${query}` : ''}`;
   try {

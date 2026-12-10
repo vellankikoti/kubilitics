@@ -4,7 +4,7 @@ import { useNamespacesFromCluster } from '@/hooks/useNamespacesFromCluster';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PageLayout } from '@/components/layout/PageLayout';
 import {
@@ -320,6 +320,7 @@ export default function Pods() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  const {
    data: serverItems,
    isLoading: serverIsLoading,
@@ -329,9 +330,12 @@ export default function Pods() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<PodResource>('pods', selectedNamespaces.size === 1 ? Array.from(selectedNamespaces)[0] : undefined, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    pageSize,
    search: debouncedSearch || undefined,
    sortBy: serverSort.sortBy,
@@ -340,6 +344,7 @@ export default function Pods() {
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
 
  // Wrapped setters that also reset fallback pageIndex (status cards, namespace filter)
  const handleNamespaceChange = useCallback((ns: Set<string>) => {
@@ -991,7 +996,6 @@ export default function Pods() {
  />
 
  {/* Stats Cards — quick filters for Status column */}
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
  <ListPageStatCard
  label="Total Pods"
@@ -1001,8 +1005,7 @@ export default function Pods() {
  isLoading={isLoading}
  selected={!statusPhaseFilter}
  onClick={() => { setStatusPhaseAndResetPage(null); setColumnFilter('status', null); }}
- className={cn(!statusPhaseFilter && !isLoading && 'ring-2 ring-primary')}
- />
+ className={cn(!statusPhaseFilter && !isLoading && 'ring-2 ring-primary')} {...fc('all')} />
  <ListPageStatCard
  label={stats.isPageOnly ? "Running (page)" : "Running"}
  value={stats.running}
@@ -1012,8 +1015,7 @@ export default function Pods() {
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Running'}
  onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Running' ? null : 'Running'); setColumnFilter('status', statusPhaseFilter === 'Running' ? null : new Set<string>(POD_CARD_STATUSES.running)); }}
- className={cn(statusPhaseFilter === 'Running' && 'ring-2 ring-emerald-500')}
- />
+ className={cn(statusPhaseFilter === 'Running' && 'ring-2 ring-emerald-500')} {...fc('running')} />
  <ListPageStatCard
  label={stats.isPageOnly ? "Succeeded (page)" : "Succeeded"}
  value={stats.succeeded}
@@ -1023,8 +1025,7 @@ export default function Pods() {
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Succeeded'}
  onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Succeeded' ? null : 'Succeeded'); setColumnFilter('status', statusPhaseFilter === 'Succeeded' ? null : new Set<string>(POD_CARD_STATUSES.succeeded)); }}
- className={cn(statusPhaseFilter === 'Succeeded' && 'ring-2 ring-blue-500')}
- />
+ className={cn(statusPhaseFilter === 'Succeeded' && 'ring-2 ring-blue-500')} {...fc('succeeded')} />
  <ListPageStatCard
  label={stats.isPageOnly ? "Pending (page)" : "Pending"}
  value={stats.pending}
@@ -1034,8 +1035,7 @@ export default function Pods() {
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Pending'}
  onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Pending' ? null : 'Pending'); setColumnFilter('status', statusPhaseFilter === 'Pending' ? null : new Set<string>(POD_CARD_STATUSES.pending)); }}
- className={cn(statusPhaseFilter === 'Pending' && 'ring-2 ring-amber-500')}
- />
+ className={cn(statusPhaseFilter === 'Pending' && 'ring-2 ring-amber-500')} {...fc('pending')} />
  <ListPageStatCard
  label={stats.isPageOnly ? "Failed (page)" : "Failed"}
  value={stats.failed}
@@ -1045,8 +1045,7 @@ export default function Pods() {
  isLoading={isLoading}
  selected={statusPhaseFilter === 'Failed'}
  onClick={() => { setStatusPhaseAndResetPage(statusPhaseFilter === 'Failed' ? null : 'Failed'); setColumnFilter('status', statusPhaseFilter === 'Failed' ? null : new Set<string>(POD_CARD_STATUSES.failed)); }}
- className={cn(statusPhaseFilter === 'Failed' && 'ring-2 ring-rose-500')}
- />
+ className={cn(statusPhaseFilter === 'Failed' && 'ring-2 ring-rose-500')} {...fc('failed')} />
  </div>
 
  <BulkActionBar

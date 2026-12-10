@@ -34,7 +34,7 @@ import { ResourceCommandBar, ResourceExportDropdown, ListViewSegmentedControl, N
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { ResourceCreator, DEFAULT_YAMLS } from '@/components/editor';
 import { useQuery } from '@tanstack/react-query';
@@ -258,6 +258,7 @@ export default function Deployments() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -269,9 +270,12 @@ export default function Deployments() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<DeploymentResource>('deployments', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -279,6 +283,7 @@ export default function Deployments() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  // Counters are shimmering (not wrong) until the full set is in.
  const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
@@ -691,14 +696,13 @@ spec:
  }
  />
 
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={DeploymentIcon as unknown as React.ComponentType} iconColor="text-primary" isLoading={isLoading || statsPending} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} />
- <ListPageStatCard label="Available" value={stats.available} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Healthy'); setColumnFilter('status', isOn ? null : new Set(['Healthy'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} />
- <ListPageStatCard label="Progressing" value={stats.progressing} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Progressing'); setColumnFilter('status', isOn ? null : new Set(['Progressing'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} />
- <ListPageStatCard label="Degraded" value={stats.degraded} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Degraded'); setColumnFilter('status', isOn ? null : new Set(['Degraded'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} />
- <ListPageStatCard label="Paused" value={stats.paused} icon={PauseCircle} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Paused')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Paused'); setColumnFilter('status', isOn ? null : new Set(['Paused'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Paused') && 'ring-2 ring-blue-500')} />
- <ListPageStatCard label="Scale Events (24h)" value={stats.scaleEvents24h} icon={Activity} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} selected={columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')} onClick={() => { if (columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')) setColumnFilter('hadScaleEvent24h', null); else setColumnFilter('hadScaleEvent24h', new Set(['Yes'])); }} className={cn(columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes') && 'ring-2 ring-cyan-500')} />
+ <ListPageStatCard label="Total" value={stats.total} icon={DeploymentIcon as unknown as React.ComponentType} iconColor="text-primary" isLoading={isLoading || statsPending} selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} {...fc('all')} />
+ <ListPageStatCard label="Available" value={stats.available} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Healthy')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Healthy'); setColumnFilter('status', isOn ? null : new Set(['Healthy'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Healthy') && 'ring-2 ring-emerald-500')} {...fc('healthy')} />
+ <ListPageStatCard label="Progressing" value={stats.progressing} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Progressing')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Progressing'); setColumnFilter('status', isOn ? null : new Set(['Progressing'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Progressing') && 'ring-2 ring-amber-500')} {...fc('progressing')} />
+ <ListPageStatCard label="Degraded" value={stats.degraded} icon={XCircle} iconColor="text-rose-600" valueClassName="text-rose-600" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Degraded')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Degraded'); setColumnFilter('status', isOn ? null : new Set(['Degraded'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Degraded') && 'ring-2 ring-rose-500')} {...fc('degraded')} />
+ <ListPageStatCard label="Paused" value={stats.paused} icon={PauseCircle} iconColor="text-blue-500" valueClassName="text-blue-500" isLoading={isLoading || statsPending} selected={columnFilters.status?.size === 1 && columnFilters.status.has('Paused')} onClick={() => { const isOn = columnFilters.status?.size === 1 && columnFilters.status.has('Paused'); setColumnFilter('status', isOn ? null : new Set(['Paused'])); setPageIndex(0); }} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Paused') && 'ring-2 ring-blue-500')} {...fc('paused')} />
+ <ListPageStatCard label="Scale Events (24h)" value={stats.scaleEvents24h} icon={Activity} iconColor="text-cyan-500" valueClassName="text-cyan-600" isLoading={isLoading || statsPending} selected={columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')} onClick={() => { if (columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes')) setColumnFilter('hadScaleEvent24h', null); else setColumnFilter('hadScaleEvent24h', new Set(['Yes'])); }} className={cn(columnFilters.hadScaleEvent24h?.size === 1 && columnFilters.hadScaleEvent24h?.has('Yes') && 'ring-2 ring-cyan-500')} {...(listTruncated ? { onClick: undefined, selected: false, className: undefined } : {})} />
  </div>
 
  <BulkActionBar

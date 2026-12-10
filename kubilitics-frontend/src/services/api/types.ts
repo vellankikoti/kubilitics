@@ -203,7 +203,7 @@ export interface BackendCapabilities {
 export interface BackendResourceListResponse {
   kind?: string;
   apiVersion?: string;
-  metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number; total?: number };
+  metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number; total?: number; facets?: Record<string, number> };
   items: Record<string, unknown>[];
 }
 

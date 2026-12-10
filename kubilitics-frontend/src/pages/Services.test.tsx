@@ -129,20 +129,32 @@ describe('Services page — endpoint health from one stats call', () => {
     expect(mockGetServiceStats).toHaveBeenCalledTimes(1);
   });
 
-  it('warns that cards cover only loaded rows once the list reaches the full-set limit', async () => {
+  it('on a list past the full-set limit, cards show server-side counts and clicks filter on the server', async () => {
     const many = Array.from({ length: 5000 }, (_, n) => svc(`svc-${n}`));
-    // like the real backend: honour `limit`, report the true total
-    mockListResources.mockImplementation((async (_b: string, _c: string, _k: string, p?: { limit?: number }) => ({
-      items: many.slice(0, p?.limit ?? 10), metadata: { total: 7200 },
+    const facets = { all: 7200, clusterip: 7000, nodeport: 100, loadbalancer: 100, externalname: 0, unhealthyendpoints: 9 };
+    // like the real backend: honour limit and facet, report the true total + facet counts
+    mockListResources.mockImplementation((async (_b: string, _c: string, _k: string, p?: { limit?: number; facet?: string; facets?: boolean }) => ({
+      items: many.slice(0, p?.limit ?? 10),
+      metadata: { total: p?.facet ? facets[p.facet as keyof typeof facets] : 7200, ...(p?.facets ? { facets } : {}) },
     })) as never);
     renderPage();
-    const notice = await screen.findByTestId('truncated-list-notice');
-    expect(notice.textContent).toContain('7,200');
+
+    // re-query each time: the card node is replaced when the server counts arrive
+    const unhealthy = () => screen.getByRole('button', { name: /unhealthy endpoints/i });
+    await vi.waitFor(() => expect(unhealthy().textContent).toContain('9'), { timeout: 8000 });
+    expect(screen.getByRole('button', { name: /total services/i }).textContent).toContain('7200');
+
+    fireEvent.click(unhealthy());
+    await vi.waitFor(() => {
+      const calls = mockListResources.mock.calls as unknown as Array<[string, string, string, { facet?: string; facets?: boolean }?]>;
+      expect(calls.some((c) => c[3]?.facet === 'unhealthyendpoints' && c[3]?.facets === true)).toBe(true);
+    }, { timeout: 8000 });
   });
 
-  it('shows no warning for a list that fits', async () => {
+  it('below the limit it makes no facet requests (the browser holds the whole list)', async () => {
     renderPage();
     await screen.findByText('web');
-    expect(screen.queryByTestId('truncated-list-notice')).not.toBeInTheDocument();
+    const calls = mockListResources.mock.calls as unknown as Array<[string, string, string, { facet?: string; facets?: boolean }?]>;
+    expect(calls.every((c) => !c[3]?.facet && !c[3]?.facets)).toBe(true);
   });
 });

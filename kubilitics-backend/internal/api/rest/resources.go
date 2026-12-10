@@ -324,6 +324,21 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 		cacheLimit = maxLimitCache
 	}
 
+	// Server-side facets (card counts + card filter) need the WHOLE scoped set
+	// before paging, so retrieve everything and page after facet filtering.
+	facetID := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("facet")))
+	wantFacetCounts := r.URL.Query().Get("facets") == "1"
+	facetMode := (facetID != "" || wantFacetCounts) && len(facetsForKind(kind)) > 0
+	if facetID != "" && len(facetsForKind(kind)) == 0 {
+		requestID := logger.FromContext(r.Context())
+		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Unknown facet for kind", requestID)
+		return
+	}
+	pageOffset, pageLimit := offset, cacheLimit
+	if facetMode {
+		offset, cacheLimit = 0, 0
+	}
+
 	// PERF: Try informer cache first (Lens/Headlamp model).
 	// The OverviewCache maintains a live mirror of every resource via Watch events.
 	// Reading from cache is <1ms vs 200-2000ms for a direct K8s API call.
@@ -532,6 +547,42 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var facetCounts map[string]int
+	if facetMode {
+		fctx := &facetCtx{}
+		if facetNeedsServices(kind) {
+			if st, _, ferr := h.serviceStatsFor(r, clusterID); ferr == nil {
+				fctx.unhealthyServices = make(map[string]bool, len(st.Unhealthy))
+				for _, k := range st.Unhealthy {
+					fctx.unhealthyServices[k] = true
+				}
+			}
+		}
+		if facetNeedsConfigMaps(kind) {
+			if used, ferr := h.configMapReferenceCounts(r, clusterID); ferr == nil {
+				fctx.configMapUsedBy = used
+			}
+		}
+		filtered, counts, ok := applyFacets(kind, list.Items, facetID, wantFacetCounts, fctx)
+		if !ok {
+			requestID := logger.FromContext(r.Context())
+			respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Unknown facet", requestID)
+			return
+		}
+		facetCounts = counts
+		cacheTotal = int64(len(filtered))
+		offset = pageOffset
+		if offset >= len(filtered) {
+			filtered = []unstructured.Unstructured{}
+		} else {
+			filtered = filtered[offset:]
+		}
+		if pageLimit > 0 && len(filtered) > pageLimit {
+			filtered = filtered[:pageLimit]
+		}
+		list.Items = filtered
+	}
+
 	// BE-FUNC-002: Return pagination metadata: items + metadata with continue token and total
 	itemsRaw := listItemsToRaw(list.Items)
 	if redact.IsSecretKind(kind) {
@@ -560,6 +611,9 @@ func (h *Handler) ListResources(w http.ResponseWriter, r *http.Request) {
 	if cacheHit || cacheTotal >= 0 {
 		// Expose offset so clients can implement page navigation
 		meta["offset"] = offset
+	}
+	if facetCounts != nil {
+		meta["facets"] = facetCounts
 	}
 	if listTruncated {
 		// The set was larger than maxFallbackItems; total is a lower bound.

@@ -25,7 +25,7 @@ import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, t
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { getRowAnimationClass } from '@/hooks/useResourceLiveUpdates';
 import type { StatusPillVariant } from '@/components/list';
@@ -232,6 +232,7 @@ export default function CronJobs() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -243,9 +244,12 @@ export default function CronJobs() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<CronJobResource>('cronjobs', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -253,6 +257,7 @@ export default function CronJobs() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  // Counters are shimmering (not wrong) until the full set is in.
  const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
@@ -571,12 +576,11 @@ spec:
  ) : undefined}
  />
 
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={CronJobIcon as unknown as React.ComponentType<{ className?: string }>} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Active" value={stats.active} icon={Clock} iconColor="text-cyan-500" valueClassName="text-cyan-600" selected={columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes')} onClick={() => setColumnFilter('hasActiveJobs', new Set(['Yes']))} className={cn(columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes') && 'ring-2 ring-cyan-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Suspended" value={stats.suspended} icon={Pause} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Suspended')} onClick={() => setColumnFilter('status', new Set(['Suspended']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Suspended') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Has Run" selected={columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes')} onClick={() => setColumnFilter('hasRun', columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') && 'ring-2 ring-primary')} value={stats.onSchedule} icon={CalendarCheck} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Total" value={stats.total} icon={CronJobIcon as unknown as React.ComponentType<{ className?: string }>} iconColor="text-primary" selected={!columnFilters.status?.size} onClick={() => setColumnFilter('status', null)} className={cn(!columnFilters.status?.size && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('all')} />
+ <ListPageStatCard label="Active" value={stats.active} icon={Clock} iconColor="text-cyan-500" valueClassName="text-cyan-600" selected={columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes')} onClick={() => setColumnFilter('hasActiveJobs', new Set(['Yes']))} className={cn(columnFilters.hasActiveJobs?.size === 1 && columnFilters.hasActiveJobs.has('Yes') && 'ring-2 ring-cyan-500')} isLoading={isLoading || statsPending} {...fc('active')} />
+ <ListPageStatCard label="Suspended" value={stats.suspended} icon={Pause} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && columnFilters.status.has('Suspended')} onClick={() => setColumnFilter('status', new Set(['Suspended']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status.has('Suspended') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} {...fc('suspended')} />
+ <ListPageStatCard label="Has Run" selected={columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes')} onClick={() => setColumnFilter('hasRun', columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') ? null : new Set(['Yes']))} className={cn(columnFilters.hasRun?.size === 1 && columnFilters.hasRun.has('Yes') && 'ring-2 ring-primary')} value={stats.onSchedule} icon={CalendarCheck} iconColor="text-emerald-600" valueClassName="text-emerald-600" isLoading={isLoading || statsPending} {...fc('hasrun')} />
  </div>
 
  <BulkActionBar

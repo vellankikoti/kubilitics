@@ -60,7 +60,7 @@ import { useColumnVisibility } from '@/hooks/useColumnVisibility';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { toast } from '@/components/ui/sonner';
 import { openExternal } from '@/lib/tauri';
 import { useMultiSelect } from '@/hooks/useMultiSelect';
@@ -175,6 +175,7 @@ export default function Ingresses() {
  });
  const fullSetLoaded = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length < FULL_LIST_LIMIT;
  const listTruncated = !!fallbackData && Array.isArray(fallbackData.items) && fallbackData.items.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path (backend + informer cache) — avoids ever
  // fetching the full unbounded resource list for this kind.
  const {
@@ -186,9 +187,12 @@ export default function Ingresses() {
    refetch: serverRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sIngress>('ingresses', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -196,6 +200,7 @@ export default function Ingresses() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  // Counters are shimmering (not wrong) until the full set is in.
  const statsPending = isBackendAvailable && !fallbackData && !fallbackIsError;
 
@@ -265,7 +270,6 @@ export default function Ingresses() {
  healthy: itemsAfterSearchAndNs.filter(i => i.status === 'Healthy').length,
  degraded: itemsAfterSearchAndNs.filter(i => i.status === 'Degraded' || i.status === 'Error').length,
  tlsEnabled: itemsAfterSearchAndNs.filter(i => i.tls).length,
- tlsExpiring: 0,
  }), [itemsAfterSearchAndNs, serverMode, serverTotal]);
 
  const ingressesTableConfig: ColumnConfig<Ingress>[] = useMemo(() => [
@@ -276,7 +280,6 @@ export default function Ingresses() {
  { columnId: 'hosts', getValue: (i) => i.hosts, sortable: true, filterable: false },
  { columnId: 'address', getValue: (i) => i.address, sortable: true, filterable: false },
  { columnId: 'tls', getValue: (i) => (i.tls ? 'Yes' : 'No'), sortable: true, filterable: true },
- { columnId: 'tlsExpiring', getValue: () => 'No', sortable: false, filterable: true },
  { columnId: 'rulesCount', getValue: (i) => i.rulesCount, sortable: true, filterable: false },
  { columnId: 'defaultBackend', getValue: (i) => i.defaultBackend, sortable: true, filterable: false },
  {
@@ -527,13 +530,11 @@ spec:
  />
 
  {/* Stats Cards - with icons like Deployments */}
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
- <ListPageStatCard label="Total" value={stats.total} icon={Route} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Healthy" value={stats.healthy} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="Degraded" value={stats.degraded} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && (columnFilters.status?.has('Degraded') || columnFilters.status?.has('Error'))} onClick={() => setColumnFilter('status', new Set(['Degraded']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Degraded') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="TLS Enabled" value={stats.tlsEnabled} icon={Lock} iconColor="text-green-600" valueClassName="text-green-600" selected={columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')} onClick={() => { if (columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')) setColumnFilter('tls', null); else setColumnFilter('tls', new Set(['Yes'])); }} className={cn(columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes') && 'ring-2 ring-green-600')} isLoading={isLoading || statsPending} />
- <ListPageStatCard label="TLS Expiring" value={stats.tlsExpiring} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')} onClick={() => { if (columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes')) setColumnFilter('tlsExpiring', null); else setColumnFilter('tlsExpiring', new Set(['Yes'])); }} className={cn(columnFilters.tlsExpiring?.size === 1 && columnFilters.tlsExpiring?.has('Yes') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} />
+ <ListPageStatCard label="Total" value={stats.total} icon={Route} iconColor="text-primary" selected={!hasActiveFilters} onClick={clearAllFilters} className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')} isLoading={isLoading || statsPending} {...fc('all')} />
+ <ListPageStatCard label="Healthy" value={stats.healthy} icon={CheckCircle2} iconColor="text-emerald-600" valueClassName="text-emerald-600" selected={columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy')} onClick={() => setColumnFilter('status', new Set(['Healthy']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Healthy') && 'ring-2 ring-emerald-500')} isLoading={isLoading || statsPending} {...fc('healthy')} />
+ <ListPageStatCard label="Degraded" value={stats.degraded} icon={Clock} iconColor="text-amber-600" valueClassName="text-amber-600" selected={columnFilters.status?.size === 1 && (columnFilters.status?.has('Degraded') || columnFilters.status?.has('Error'))} onClick={() => setColumnFilter('status', new Set(['Degraded']))} className={cn(columnFilters.status?.size === 1 && columnFilters.status?.has('Degraded') && 'ring-2 ring-amber-500')} isLoading={isLoading || statsPending} {...fc('degraded')} />
+ <ListPageStatCard label="TLS Enabled" value={stats.tlsEnabled} icon={Lock} iconColor="text-green-600" valueClassName="text-green-600" selected={columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')} onClick={() => { if (columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes')) setColumnFilter('tls', null); else setColumnFilter('tls', new Set(['Yes'])); }} className={cn(columnFilters.tls?.size === 1 && columnFilters.tls?.has('Yes') && 'ring-2 ring-green-600')} isLoading={isLoading || statsPending} {...fc('tls')} />
  </div>
 
  <ResourceListTableToolbar

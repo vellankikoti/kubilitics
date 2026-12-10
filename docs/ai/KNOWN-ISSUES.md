@@ -1671,9 +1671,13 @@ Found by clicking every stat card on every list page against a kind cluster and 
 | Dead cards: no onClick or `onClick={() => {}}` (APIServices, Leases, ControllerRevisions, DeviceClasses, PodTemplates, RoleBindings, ServiceAccounts, VPA, NetworkPolicies Default Deny, CronJobs) | never wired | wired to hidden filter columns; Leases "Held" now excludes expired (same rule as the leaseState column) |
 | CronJobs "Overdue" always 0, "Success Rate (7d)" always "-", "On Schedule" really "has ever run" | hardcoded placeholders | removed the two placeholder cards; renamed to "Has Run" and made it filter |
 | Events "Resources Affected" click only cleared filters | metric (distinct objects), not a row subset | plain non-clickable metric |
-| Lists >= 5000 items: cards/filters cover only loaded rows | browser holds at most FULL_LIST_LIMIT rows | **Disclosed, not solved**: `TruncatedListNotice` banner on all 12 full-set pages. Exact counts at that scale need per-kind server-side facet counts (derived pod status lives in TS) — open follow-up |
+| Lists >= 5000 items: cards/filters covered only loaded rows | browser holds at most FULL_LIST_LIMIT rows | **FIXED (server-side facets)**: `GET .../resources/{kind}?facets=1&facet=<id>` counts every card over the whole scoped set in the informer cache and filters before paging (`list_facets.go`, 12 kinds). Pages switch to it automatically past the limit (`useServerFacets`). Go predicates are twins of each page's `transformResource`; pinned by `list_facets_test.go` and by running the live card matrix with `VITE_FULL_LIST_LIMIT=1` (forces every list into server mode): same numbers as client mode, equal to kubectl. Deployments "Scale Events" (events-based, client only) is non-clickable in this mode. |
 
 Intentionally still non-clickable (metrics, not row subsets): DaemonSets Node Coverage, Jobs Completion Rate,
 StatefulSets PVC Bound, LimitRanges Namespaces Covered, NetworkPolicies Unprotected Pods, IngressClasses Controllers,
 PodTemplates Namespaces, ResourceSlices By Driver/Nodes/Pools.
 Not audited live (no fixtures / CRD-backed): VPA, DeviceClasses, ResourceSlices, VolumeSnapshots*, BGP/IPAddressPools.
+
+Also removed: Ingresses "TLS Expiring" (hardcoded 0, never computed). ReplicaSets "Mismatched" now counts the same rows its click selects;
+legacy `kubernetes.io/dockercfg` Secrets now count under "Docker Config" in both modes.
+To exercise the >5000 path on a small cluster: `VITE_FULL_LIST_LIMIT=1 npx vite` (backend unchanged).

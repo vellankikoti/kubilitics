@@ -49,7 +49,7 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useNamespaceFilter } from '@/hooks/useNamespaceFilter';
 import { useListSearchState } from '@/hooks/useListSearchState';
 import { FULL_LIST_LIMIT } from '@/lib/listLimits';
-import { TruncatedListNotice } from '@/components/list/TruncatedListNotice';
+import { useServerFacetState, serverFacetCard } from '@/hooks/useServerFacets';
 import { buildAutoWidthColumns } from '@/lib/tableSizing';
 import { ConfigMapIcon } from '@/components/icons/KubernetesIcons';
 import { useTableFiltersAndSort, mapClientSortToServerSort, type ColumnConfig, type ServerSortField } from '@/hooks/useTableFiltersAndSort';
@@ -190,6 +190,7 @@ export default function ConfigMaps() {
  // not the 10 rows of the server page. Server paging is the first paint and the fallback for huge lists.
  const fullSetLoaded = !!data && Array.isArray(data.allItems) && data.allItems.length < FULL_LIST_LIMIT;
  const listTruncated = !!data && Array.isArray(data.allItems) && data.allItems.length >= FULL_LIST_LIMIT;
+ const sf = useServerFacetState(listTruncated);
  // Server-side pagination path for the rendered rows — bounded regardless
  // of cluster size. Stats above intentionally still use the full list.
  const {
@@ -201,9 +202,12 @@ export default function ConfigMaps() {
    refetch: rowsServerRefetch,
    pagination: serverPagination,
    total: serverTotal,
+   facetCounts: serverFacetCounts,
    isBackendAvailable,
  } = useServerPaginatedResourceList<K8sConfigMap>('configmaps', singleSelectedNamespaceForFetch, {
    enabled: !fullSetLoaded,
+   facet: sf.facet,
+   facets: listTruncated,
    namespaces: selectedNamespaces.size > 1 ? Array.from(selectedNamespaces) : undefined,
    pageSize,
    search: debouncedSearch || undefined,
@@ -211,6 +215,7 @@ export default function ConfigMaps() {
    sortOrder: serverSort.sortOrder,
  });
  const serverMode = isBackendAvailable && !fullSetLoaded;
+ const fc = serverFacetCard(sf, listTruncated, serverFacetCounts);
  const isLoading = serverMode ? rowsServerIsLoading : statsIsLoading;
  const isError = serverMode ? rowsServerIsError : statsIsError;
  const isFetching = serverMode ? rowsServerIsFetching : false;
@@ -555,7 +560,6 @@ data: {}
  }
  />
 
- {listTruncated && <TruncatedListNotice total={serverTotal} />}
  <div className={cn('grid grid-cols-2 sm:grid-cols-4 gap-4', !isConnected && 'opacity-60')}>
  <ListPageStatCard
  label="Total ConfigMaps"
@@ -565,8 +569,7 @@ data: {}
  selected={!hasActiveFilters}
  onClick={clearAllFilters}
  className={cn(!hasActiveFilters && !isLoading && 'ring-2 ring-primary')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('all')} />
  <ListPageStatCard
  label="In Use"
  value={statsWithUsage.inUse}
@@ -576,8 +579,7 @@ data: {}
  selected={columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use')}
  onClick={() => { if (columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use')) setColumnFilter('usage', null); else setColumnFilter('usage', new Set(['In Use'])); }}
  className={cn(columnFilters.usage?.size === 1 && columnFilters.usage.has('In Use') && 'ring-2 ring-emerald-500')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('inuse')} />
  <ListPageStatCard
  label="Unused"
  value={statsWithUsage.unused}
@@ -586,8 +588,7 @@ data: {}
  selected={columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused')}
  onClick={() => { if (columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused')) setColumnFilter('usage', null); else setColumnFilter('usage', new Set(['Unused'])); }}
  className={cn(columnFilters.usage?.size === 1 && columnFilters.usage.has('Unused') && 'ring-2 ring-primary')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('unused')} />
  <ListPageStatCard
  label="Large (>1MB)"
  value={statsWithUsage.large}
@@ -597,8 +598,7 @@ data: {}
  selected={columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes')}
  onClick={() => { if (columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes')) setColumnFilter('isLarge', null); else setColumnFilter('isLarge', new Set(['Yes'])); }}
  className={cn(columnFilters.isLarge?.size === 1 && columnFilters.isLarge.has('Yes') && 'ring-2 ring-amber-600')}
- isLoading={isLoading}
- />
+ isLoading={isLoading} {...fc('large')} />
  </div>
 
  <BulkActionBar

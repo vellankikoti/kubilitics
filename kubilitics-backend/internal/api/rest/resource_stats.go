@@ -123,6 +123,26 @@ func referencedConfigMapKeys(pod *corev1.Pod) []string {
 	return keys
 }
 
+// configMapReferenceCounts returns "namespace/name" -> number of pods that
+// reference the ConfigMap (volume, envFrom or env valueFrom), one pass over pods.
+func (h *Handler) configMapReferenceCounts(r *http.Request, clusterID string) (map[string]int, error) {
+	pods, err := h.podsForStats(r, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	referenced := make(map[string]int)
+	for i := range pods {
+		seen := make(map[string]bool)
+		for _, key := range referencedConfigMapKeys(&pods[i]) {
+			if !seen[key] { // one pod counts once however many ways it references the map
+				seen[key] = true
+				referenced[key]++
+			}
+		}
+	}
+	return referenced, nil
+}
+
 // GetConfigMapStats handles GET /clusters/{clusterId}/resources/configmaps/stats
 // Replaces the frontend's previous pattern of (a) fetching every ConfigMap
 // client-side just to compute large/withBinary/immutable counts, and (b)
@@ -154,22 +174,11 @@ func (h *Handler) GetConfigMapStats(w http.ResponseWriter, r *http.Request) {
 		}
 		configMaps = list.Items
 	}
-	pods, err := h.podsForStats(r, clusterID)
+	referenced, err := h.configMapReferenceCounts(r, clusterID)
 	if err != nil {
 		requestID := logger.FromContext(r.Context())
 		respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
 		return
-	}
-
-	referenced := make(map[string]int)
-	for i := range pods {
-		seen := make(map[string]bool)
-		for _, key := range referencedConfigMapKeys(&pods[i]) {
-			if !seen[key] { // one pod counts once however many ways it references the map
-				seen[key] = true
-				referenced[key]++
-			}
-		}
 	}
 
 	stats := ConfigMapStats{Total: len(configMaps), UsedBy: map[string]int{}}
@@ -318,6 +327,38 @@ type ServiceStats struct {
 	Unhealthy []string `json:"unhealthy"`
 }
 
+// serviceStatsFor builds ServiceStats from the cache (or one live list when the
+// cache is cold). The error is a user-facing message plus whether the cluster
+// client itself was unavailable.
+func (h *Handler) serviceStatsFor(r *http.Request, clusterID string) (ServiceStats, int, error) {
+	im := h.clusterService.GetInformerManager(clusterID)
+	services, okS := k8s.ListTypedFromCache[corev1.Service](im, "services", "", metav1.ListOptions{})
+	eps, okE := k8s.ListTypedFromCache[corev1.Endpoints](im, "endpoints", "", metav1.ListOptions{})
+	if !okS || !okE {
+		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
+		if err != nil {
+			return ServiceStats{}, http.StatusNotFound, err
+		}
+		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
+		defer cancel()
+		if !okS {
+			list, err := client.Clientset.CoreV1().Services("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				return ServiceStats{}, http.StatusInternalServerError, err
+			}
+			services = list.Items
+		}
+		if !okE {
+			list, err := client.Clientset.CoreV1().Endpoints("").List(cctx, metav1.ListOptions{})
+			if err != nil {
+				return ServiceStats{}, http.StatusInternalServerError, err
+			}
+			eps = list.Items
+		}
+	}
+	return buildServiceStats(services, eps), http.StatusOK, nil
+}
+
 // GetServiceStats handles GET /clusters/{clusterId}/resources/services/stats
 // in a single cache pass over Services and Endpoints.
 func (h *Handler) GetServiceStats(w http.ResponseWriter, r *http.Request) {
@@ -327,36 +368,17 @@ func (h *Handler) GetServiceStats(w http.ResponseWriter, r *http.Request) {
 		respondErrorWithCode(w, http.StatusBadRequest, ErrCodeInvalidRequest, "Invalid clusterId", requestID)
 		return
 	}
-	im := h.clusterService.GetInformerManager(clusterID)
-	services, okS := k8s.ListTypedFromCache[corev1.Service](im, "services", "", metav1.ListOptions{})
-	eps, okE := k8s.ListTypedFromCache[corev1.Endpoints](im, "endpoints", "", metav1.ListOptions{})
-	if !okS || !okE {
-		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
-		if err != nil {
+	stats, code, err := h.serviceStatsFor(r, clusterID)
+	if err != nil {
+		if code == http.StatusNotFound {
 			requestID := logger.FromContext(r.Context())
-			respondErrorWithCode(w, http.StatusNotFound, ErrCodeNotFound, err.Error(), requestID)
-			return
+			respondErrorWithCode(w, code, ErrCodeNotFound, err.Error(), requestID)
+		} else {
+			respondError(w, code, err.Error())
 		}
-		cctx, cancel := context.WithTimeout(r.Context(), liveListTimeout)
-		defer cancel()
-		if !okS {
-			list, err := client.Clientset.CoreV1().Services("").List(cctx, metav1.ListOptions{})
-			if err != nil {
-				respondError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			services = list.Items
-		}
-		if !okE {
-			list, err := client.Clientset.CoreV1().Endpoints("").List(cctx, metav1.ListOptions{})
-			if err != nil {
-				respondError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			eps = list.Items
-		}
+		return
 	}
-	respondJSON(w, http.StatusOK, buildServiceStats(services, eps))
+	respondJSON(w, http.StatusOK, stats)
 }
 
 func buildServiceStats(services []corev1.Service, eps []corev1.Endpoints) ServiceStats {
