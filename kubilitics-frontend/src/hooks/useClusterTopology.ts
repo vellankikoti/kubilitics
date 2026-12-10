@@ -92,7 +92,7 @@ export function useClusterTopology({
     },
     enabled: queryEnabled,
     // Removed refetchInterval - rely on global defaults (refetchOnWindowFocus/reconnect)
-    staleTime: 120_000,      // Live updates are throttled (useTopologyLiveUpdates); don't refetch on remount
+    staleTime: 120_000,      // Live updates are throttled (useResourceLiveUpdates); do not refetch on remount
     refetchOnWindowFocus: false,
     retry: 1,                // Only retry once — fail fast, show error state
     retryDelay: 2_000,       // 2s before retry

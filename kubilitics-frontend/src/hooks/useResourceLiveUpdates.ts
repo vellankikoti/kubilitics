@@ -1,7 +1,8 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useBackendWebSocket } from './useBackendWebSocket';
 import { useBackendConfigStore } from '@/stores/backendConfigStore';
+import { throttleLeadingTrailing } from '@/lib/throttle';
 
 export interface UseResourceLiveUpdatesOptions {
     clusterId: string | null | undefined;
@@ -21,6 +22,27 @@ function normalizeKind(kind: string): string {
     if (s === 'runtimeclass') return 'runtimeclasses';
     if (s === 'endpoints') return 'endpoints';
     return s + 's';
+}
+
+/**
+ * Minimum gap between topology refetches. A topology build is expensive (up to
+ * 35s on large clusters) and every refetch can trigger a full graph relayout,
+ * so live updates are throttled hard rather than refetched per event.
+ */
+const TOPOLOGY_REFRESH_INTERVAL_MS = 8000;
+
+/** Kinds whose churn never changes the graph shape on its own. */
+const TOPOLOGY_NEUTRAL_KINDS = new Set(['Event', 'Endpoints', 'Lease']);
+
+/**
+ * List queries live under two key families:
+ *   ['backend','resources',           clusterId, project, kind, …]  (full lists)
+ *   ['backend','resources-paginated', clusterId, project, kind, …]  (server-paginated tables)
+ * Both must react to live events. Matching only 'resources' left every
+ * paginated table (Pods, Deployments, …) stale until the 5-minute poll.
+ */
+function isBackendListKey(key: readonly unknown[]): boolean {
+    return key[0] === 'backend' && (key[1] === 'resources' || key[1] === 'resources-paginated');
 }
 
 // ── PERF Area 6: Row Animation Tracking ────────────────────────────────────────
@@ -103,13 +125,22 @@ export function useResourceLiveUpdates({
     const pendingInvalidations = useRef<Set<string>>(new Set());
     const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+    // Throttled topology refresh (only refetches if a topology view is mounted).
+    const refreshTopology = useMemo(
+        () =>
+            throttleLeadingTrailing(() => {
+                if (clusterId) queryClient.invalidateQueries({ queryKey: ['topology', clusterId] });
+            }, TOPOLOGY_REFRESH_INTERVAL_MS),
+        [clusterId, queryClient]
+    );
+    useEffect(() => () => refreshTopology.cancel(), [refreshTopology]);
+
     const flushInvalidations = useCallback(() => {
         const pending = pendingInvalidations.current;
         if (pending.size === 0) return;
 
-        // NOTE (FE-1): topology is deliberately NOT invalidated here. This
-        // flush runs on every 200ms burst of any pod event; topology refetches
-        // are throttled separately in useTopologyLiveUpdates.
+        // NOTE (FE-1): topology is deliberately NOT invalidated here (this
+        // flush runs on every 200ms burst); see refreshTopology (throttled).
 
         // Invalidate each unique resource type
         for (const normalizedKind of pending) {
@@ -117,8 +148,7 @@ export function useResourceLiveUpdates({
                 predicate: (query) => {
                     const key = query.queryKey;
                     return (
-                        key[0] === 'backend' &&
-                        key[1] === 'resources' &&
+                        isBackendListKey(key) &&
                         key[2] === clusterId &&
                         key[4] === normalizedKind
                     );
@@ -144,6 +174,7 @@ export function useResourceLiveUpdates({
                 if (resource && resource.type) {
                     const normalizedKind = normalizeKind(resource.type);
                     pendingInvalidations.current.add(normalizedKind);
+                    if (!TOPOLOGY_NEUTRAL_KINDS.has(resource.type)) refreshTopology();
 
                     // PERF Area 6: Track per-UID animation if the event includes object details
                     const uid = resource.uid || resource.data?.uid || resource.metadata?.uid;
@@ -161,9 +192,11 @@ export function useResourceLiveUpdates({
                     flushTimer.current = setTimeout(flushInvalidations, 200);
                 }
             }
-            // topology_update is handled (throttled) by useTopologyLiveUpdates.
+            else if (type === 'topology_update') {
+                refreshTopology();
+            }
         },
-        [clusterId, queryClient, flushInvalidations]
+        [clusterId, queryClient, flushInvalidations, refreshTopology]
     );
 
     // FE-4: after a reconnect, events from the outage are lost — refetch every
@@ -172,7 +205,7 @@ export function useResourceLiveUpdates({
     const onReconnect = useCallback(() => {
         if (!clusterId) return;
         queryClient.invalidateQueries({
-            predicate: (q) => q.queryKey[0] === 'backend' && q.queryKey[1] === 'resources' && q.queryKey[2] === clusterId,
+            predicate: (q) => isBackendListKey(q.queryKey) && q.queryKey[2] === clusterId,
         });
     }, [clusterId, queryClient]);
 
