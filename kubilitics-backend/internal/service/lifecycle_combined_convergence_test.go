@@ -111,7 +111,33 @@ const (
 // sampling.
 func labeledGoroutines(t *testing.T) int {
 	t.Helper()
-	time.Sleep(50 * time.Millisecond)
+	// Informer/engine goroutines exit asynchronously after a sweep or removal,
+	// and a loaded CI runner (-race, coverage) needs far longer than a fixed
+	// pause: CI observed 3146 still alive right after the sweep, 0 a moment
+	// later. Sample until the count has been identical for several consecutive
+	// reads (bounded), so "settled" is measured, not assumed.
+	const (
+		interval  = 100 * time.Millisecond
+		stableFor = 5
+		maxWait   = 20 * time.Second
+	)
+	prev, same := -1, 0
+	for deadline := time.Now().Add(maxWait); time.Now().Before(deadline); time.Sleep(interval) {
+		n := countLabeledOnce(t)
+		if n == prev {
+			same++
+			if same >= stableFor {
+				return n
+			}
+		} else {
+			prev, same = n, 0
+		}
+	}
+	return prev
+}
+
+func countLabeledOnce(t *testing.T) int {
+	t.Helper()
 	var buf bytes.Buffer
 	if err := pprof.Lookup("goroutine").WriteTo(&buf, 1); err != nil {
 		t.Fatalf("goroutine profile: %v", err)
