@@ -18,7 +18,10 @@ ARG NODE_VERSION=20
 ARG NGINX_VERSION=1.27
 
 # ── Stage 1: Install deps + build ───────────────────────────────────────────
-FROM node:${NODE_VERSION}-alpine AS build
+# Runs on the builder's native platform: the output is static JS/CSS, identical
+# for every architecture, and emulating `vite build` under QEMU for arm64 is
+# ~10x slower (it exceeded the 20-minute CI limit).
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS build
 
 # Increase Node memory for large builds (Monaco, Three.js, etc.)
 ENV NODE_OPTIONS="--max-old-space-size=4096"
