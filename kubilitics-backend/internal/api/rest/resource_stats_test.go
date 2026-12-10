@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -285,10 +286,16 @@ func TestGetServiceStats_EndpointsAndUnhealthy(t *testing.T) {
 		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "d"},
 			Spec: corev1.ServiceSpec{Type: typ, Selector: selector}}
 	}
-	addr := func(n int) []corev1.EndpointAddress { return make([]corev1.EndpointAddress, n) }
-	ep := func(name string, ready, notReady int) *corev1.Endpoints {
-		return &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "d"},
-			Subsets: []corev1.EndpointSubset{{Addresses: addr(ready), NotReadyAddresses: addr(notReady)}}}
+	ep := func(name string, ready, notReady int) *discoveryv1.EndpointSlice {
+		f := false
+		sl := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc", Namespace: "d", Labels: map[string]string{serviceNameLabel: name}}}
+		for i := 0; i < ready; i++ {
+			sl.Endpoints = append(sl.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.1"}}) // nil Ready == ready
+		}
+		for i := 0; i < notReady; i++ {
+			sl.Endpoints = append(sl.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &f}})
+		}
+		return sl
 	}
 	router, clusterID := newSyncedStatsHandler(t,
 		svc("healthy", corev1.ServiceTypeClusterIP, sel), ep("healthy", 2, 0),

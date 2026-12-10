@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -266,11 +267,16 @@ func TestListResources_FacetsUsingClusterContext(t *testing.T) {
 	svc := func(n string) *corev1.Service {
 		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: n, Namespace: "d"}, Spec: corev1.ServiceSpec{Selector: sel}}
 	}
-	ep := func(n string, ready int) *corev1.Endpoints {
-		return &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: n, Namespace: "d"},
-			Subsets: []corev1.EndpointSubset{{Addresses: make([]corev1.EndpointAddress, ready)}}}
+	ep := func(n string, ready int) *discoveryv1.EndpointSlice {
+		sl := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: n + "-x", Namespace: "d", Labels: map[string]string{serviceNameLabel: n}}}
+		for i := 0; i < ready; i++ {
+			sl.Endpoints = append(sl.Endpoints, discoveryv1.Endpoint{Addresses: []string{"10.0.0.1"}})
+		}
+		return sl
 	}
-	cm := func(n string) *corev1.ConfigMap { return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: n, Namespace: "d"}} }
+	cm := func(n string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: n, Namespace: "d"}}
+	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "d"}, Spec: corev1.PodSpec{
 		Volumes: []corev1.Volume{{Name: "v", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "used"}}}}}}}
 	router, clusterID := newSyncedStatsHandler(t, svc("ok"), ep("ok", 2), svc("bad"), ep("bad", 0), svc("noep"), cm("used"), cm("idle1"), cm("idle2"), pod)

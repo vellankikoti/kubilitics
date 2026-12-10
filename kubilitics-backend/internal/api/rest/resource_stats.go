@@ -6,6 +6,7 @@ import (
 
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kubilitics/kubilitics-backend/internal/k8s"
@@ -333,7 +334,7 @@ type ServiceStats struct {
 func (h *Handler) serviceStatsFor(r *http.Request, clusterID string) (ServiceStats, int, error) {
 	im := h.clusterService.GetInformerManager(clusterID)
 	services, okS := k8s.ListTypedFromCache[corev1.Service](im, "services", "", metav1.ListOptions{})
-	eps, okE := k8s.ListTypedFromCache[corev1.Endpoints](im, "endpoints", "", metav1.ListOptions{})
+	eps, okE := k8s.ListTypedFromCache[discoveryv1.EndpointSlice](im, "endpointslices", "", metav1.ListOptions{})
 	if !okS || !okE {
 		client, err := h.getClientFromRequest(r.Context(), r, clusterID, h.cfg)
 		if err != nil {
@@ -349,7 +350,7 @@ func (h *Handler) serviceStatsFor(r *http.Request, clusterID string) (ServiceSta
 			services = list.Items
 		}
 		if !okE {
-			list, err := client.Clientset.CoreV1().Endpoints("").List(cctx, metav1.ListOptions{})
+			list, err := client.Clientset.DiscoveryV1().EndpointSlices("").List(cctx, metav1.ListOptions{})
 			if err != nil {
 				return ServiceStats{}, http.StatusInternalServerError, err
 			}
@@ -381,15 +382,29 @@ func (h *Handler) GetServiceStats(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, stats)
 }
 
-func buildServiceStats(services []corev1.Service, eps []corev1.Endpoints) ServiceStats {
-	out := ServiceStats{Endpoints: make(map[string]ServiceEndpointStat, len(eps)), Unhealthy: []string{}}
-	for i := range eps {
-		ready, notReady := 0, 0
-		for _, sub := range eps[i].Subsets {
-			ready += len(sub.Addresses)
-			notReady += len(sub.NotReadyAddresses)
+// serviceNameLabel ties an EndpointSlice to its Service.
+const serviceNameLabel = "kubernetes.io/service-name"
+
+// buildServiceStats derives per-service ready/total endpoint counts from
+// EndpointSlices (the supported API; core/v1 Endpoints is deprecated since
+// 1.33). An endpoint is ready unless conditions.ready is explicitly false
+// (nil means "unknown", which the API defines as ready).
+func buildServiceStats(services []corev1.Service, slices []discoveryv1.EndpointSlice) ServiceStats {
+	out := ServiceStats{Endpoints: make(map[string]ServiceEndpointStat), Unhealthy: []string{}}
+	for i := range slices {
+		svcName := slices[i].Labels[serviceNameLabel]
+		if svcName == "" {
+			continue
 		}
-		out.Endpoints[eps[i].Namespace+"/"+eps[i].Name] = ServiceEndpointStat{Ready: ready, Total: ready + notReady}
+		key := slices[i].Namespace + "/" + svcName
+		st := out.Endpoints[key]
+		for _, ep := range slices[i].Endpoints {
+			st.Total++
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				st.Ready++
+			}
+		}
+		out.Endpoints[key] = st
 	}
 	for i := range services {
 		svc := &services[i]
