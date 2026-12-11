@@ -128,6 +128,10 @@ jobs:
         working-directory: kubilitics-frontend
         env:
           TAURI_BUILD: "true"
+          # The production bundle outgrew Node's default heap (v1.3.0 release run:
+          # "FATAL ERROR: Reached heap limit", exit 134). frontend-ci.yml already
+          # sets this; the release build must too. Runners have 7 GB.
+          NODE_OPTIONS: --max-old-space-size=6144
       - name: Upload source maps to Sentry
         if: ${{ vars.SENTRY_ORG != '' }}
         run: npx @sentry/cli sourcemaps upload --release=kubilitics@${{ needs.version-check.outputs.version }} dist/
