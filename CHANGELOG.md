@@ -5,6 +5,39 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2026-12-11
+
+
+### Added
+
+- Server-side facets so cards and card filters are exact on lists >= 5000 rows by @vellankikoti ([f60014d](https://github.com/vellankikoti/kubilitics/commit/f60014d36258d37f9a56107e788fc7f4c366fbc9))
+
+
+### Documentation
+
+- Add stability gap audit and task list (gaps.md) by @vellankikoti ([f2eb210](https://github.com/vellankikoti/kubilitics/commit/f2eb210d8b215af784f9ac023c1ce3aa8a80999f))
+
+
+### Fixed
+
+- Harden WebSocket hub, topology pipeline, null contract and origin/rate-limit security by @vellankikoti ([6f94cd8](https://github.com/vellankikoti/kubilitics/commit/6f94cd89a7afebd3cb16de072ff66fd0324534f5))
+- Sidebar update loop, paginated live updates, topology refresh by @vellankikoti ([d6e1ad1](https://github.com/vellankikoti/kubilitics/commit/d6e1ad17da528a811ab62e807a0fba6f97137f21))
+- Truthful list cards, filters, counters and dashboard utilization by @vellankikoti ([6581bc4](https://github.com/vellankikoti/kubilitics/commit/6581bc42880e49111005165a34a40b7e5c25a949))
+- Remove per-row request fan-outs, make every card count what it filters by @vellankikoti ([6be7689](https://github.com/vellankikoti/kubilitics/commit/6be768978a06499d823cab516ae164cbdcd261f0))
+- Derive endpoint health from EndpointSlices, not deprecated core/v1 Endpoints by @vellankikoti ([6869c63](https://github.com/vellankikoti/kubilitics/commit/6869c6353704625abec16ad3ea4835f156dca560))
+
+
+### Misc
+
+- Regenerate for v1.2.6 by @vellankikoti ([6e43ace](https://github.com/vellankikoti/kubilitics/commit/6e43ace72a71610095d46d28dac7c0f1bccb996b))
+- Bump version to 1.2.7 and add release report by @vellankikoti ([1ee6162](https://github.com/vellankikoti/kubilitics/commit/1ee6162975a188a0293b872ae3cef2a4258a041f))
+
+
+### Tests
+
+- Count only this test's goroutines in lifecycle convergence test by @vellankikoti ([dcae005](https://github.com/vellankikoti/kubilitics/commit/dcae0052b484270fd11bfbe3305ec28990ba5b92))
+- Wait for goroutine count to settle in lifecycle convergence test by @vellankikoti ([782d9b4](https://github.com/vellankikoti/kubilitics/commit/782d9b482b573f140f9e985c0492d50859a17065))
+
 ## [1.2.6] - 2026-12-10
 
 
