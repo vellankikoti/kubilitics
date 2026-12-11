@@ -12,6 +12,7 @@
  * TASK-SCALE-002
  */
 
+import { useFeatureFlag } from '@/stores/featureFlagsStore';
 import { useState, useMemo, useCallback } from 'react';
 import {
   Search, RefreshCw, MoreHorizontal, Loader2, WifiOff, Plus, ChevronDown,
@@ -144,7 +145,10 @@ export function ResourceListPage({
   const items = useMemo(() => data?.items ?? [], [data]);
 
   // ── Criticality Scores ──────────────────────────────────────────────────
-  const { data: criticalityMap } = useCriticalityScores(effectiveNamespace);
+  // Criticality comes from the experimental blast-radius engine: skip the fetch entirely when it is off.
+  const blastRadiusEnabled = useFeatureFlag('blastRadius');
+  const { data: criticalityMapRaw } = useCriticalityScores(effectiveNamespace, blastRadiusEnabled);
+  const criticalityMap = blastRadiusEnabled ? criticalityMapRaw : undefined;
 
   const getCriticality = useCallback(
     (resource: KubernetesResource): CriticalityEntry | undefined => {

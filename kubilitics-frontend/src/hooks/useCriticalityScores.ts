@@ -19,7 +19,7 @@ export interface CriticalityEntry {
   score: number;
 }
 
-export function useCriticalityScores(namespace?: string) {
+export function useCriticalityScores(namespace?: string, enabled = true) {
   const clusterId = useActiveClusterId();
   const backendBaseUrl = useBackendConfigStore((s) => s.backendBaseUrl);
   const effectiveBaseUrl = getEffectiveBackendBaseUrl(backendBaseUrl);
@@ -44,7 +44,7 @@ export function useCriticalityScores(namespace?: string) {
       }
       return map;
     },
-    enabled: !!clusterId && isBackendConfigured,
+    enabled: enabled && !!clusterId && isBackendConfigured,
     staleTime: 60_000,
     retry: 1,
   });

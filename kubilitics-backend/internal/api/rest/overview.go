@@ -1,14 +1,19 @@
 package rest
 
 import (
+	"context"
 	"log"
 	"math"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/gorilla/mux"
+	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/kubilitics/kubilitics-backend/internal/k8s"
 	"github.com/kubilitics/kubilitics-backend/internal/models"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/logger"
 	"github.com/kubilitics/kubilitics-backend/internal/pkg/validate"
@@ -27,6 +32,17 @@ func (h *Handler) GetClusterOverview(w http.ResponseWriter, r *http.Request) {
 	// Headlamp/Lens model: try kubeconfig from request first, fall back to stored cluster
 	// Attempt to get from Hot Cache first (blazing fast)
 	if overview, ok := h.clusterService.GetOverview(clusterID); ok {
+		// The hot cache holds counts/health/alerts but NOT utilization, so the
+		// fast path used to return no utilization at all and the dashboard's
+		// capacity card said "install metrics-server" on clusters where it was
+		// running. Attach it from a short-TTL, single-flight metrics lookup.
+		if overview != nil && overview.Utilization == nil {
+			if u := h.cachedUtilization(r.Context(), clusterID); u != nil {
+				withUtil := *overview
+				withUtil.Utilization = u
+				overview = &withUtil
+			}
+		}
 		respondJSON(w, http.StatusOK, overview)
 		return
 	}
@@ -141,32 +157,7 @@ func (h *Handler) GetClusterOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Utilization (optional - Metrics Server may be unavailable)
-	var util *models.OverviewUtilization
-	if h.metricsService != nil {
-		agg, err := h.metricsService.GetClusterUtilizationWithClient(r.Context(), client)
-		if err == nil && (agg.CPUCapacityCores > 0 || agg.MemoryCapacityGiB > 0) {
-			cpuPct := 0
-			memPct := 0
-			if agg.CPUCapacityCores > 0 {
-				cpuPct = int((agg.CPUUsedCores / agg.CPUCapacityCores) * 100)
-				if cpuPct > 100 {
-					cpuPct = 100
-				}
-			}
-			if agg.MemoryCapacityGiB > 0 {
-				memPct = int((agg.MemoryUsedGiB / agg.MemoryCapacityGiB) * 100)
-				if memPct > 100 {
-					memPct = 100
-				}
-			}
-			util = &models.OverviewUtilization{
-				CPUPercent:    cpuPct,
-				MemoryPercent: memPct,
-				CPUCores:      round2(agg.CPUUsedCores),
-				MemoryGiB:     round2(agg.MemoryUsedGiB),
-			}
-		}
-	}
+	util := h.computeUtilization(r.Context(), client)
 
 	// Health score (mirror frontend logic)
 	health := computeHealth(summary, ps, warnings, critical, pods)
@@ -274,4 +265,80 @@ func computeHealth(summary *models.ClusterSummary, ps models.OverviewPodStatus, 
 	}
 
 	return models.OverviewHealth{Score: score, Grade: grade, Status: status}
+}
+
+// computeUtilization aggregates node metrics (metrics-server) against node
+// allocatable. Returns nil when metrics are unavailable.
+func (h *Handler) computeUtilization(ctx context.Context, client *k8s.Client) *models.OverviewUtilization {
+	if h.metricsService == nil || client == nil {
+		return nil
+	}
+	agg, err := h.metricsService.GetClusterUtilizationWithClient(ctx, client)
+	if err != nil || agg == nil || (agg.CPUCapacityCores <= 0 && agg.MemoryCapacityGiB <= 0) {
+		return nil
+	}
+	cpuPct, memPct := 0, 0
+	if agg.CPUCapacityCores > 0 {
+		cpuPct = int((agg.CPUUsedCores / agg.CPUCapacityCores) * 100)
+		if cpuPct > 100 {
+			cpuPct = 100
+		}
+	}
+	if agg.MemoryCapacityGiB > 0 {
+		memPct = int((agg.MemoryUsedGiB / agg.MemoryCapacityGiB) * 100)
+		if memPct > 100 {
+			memPct = 100
+		}
+	}
+	return &models.OverviewUtilization{
+		CPUPercent:    cpuPct,
+		MemoryPercent: memPct,
+		CPUCores:      round2(agg.CPUUsedCores),
+		MemoryGiB:     round2(agg.MemoryUsedGiB),
+	}
+}
+
+const utilizationTTL = 30 * time.Second
+
+type utilEntry struct {
+	at   time.Time
+	util *models.OverviewUtilization
+}
+
+var (
+	utilMu    sync.Mutex
+	utilCache = map[string]utilEntry{}
+	utilSF    singleflight.Group
+)
+
+// cachedUtilization returns utilization for a cluster, refreshing at most once
+// per utilizationTTL (single-flight, 5s bound) so the dashboard's frequent
+// overview polls never fan out into repeated metrics-server lists. A failure
+// returns the last good value (up to 5 minutes old) rather than flipping the
+// card back to "install metrics-server".
+func (h *Handler) cachedUtilization(ctx context.Context, clusterID string) *models.OverviewUtilization {
+	utilMu.Lock()
+	e, ok := utilCache[clusterID]
+	utilMu.Unlock()
+	if ok && time.Since(e.at) < utilizationTTL {
+		return e.util
+	}
+	v, _, _ := utilSF.Do(clusterID, func() (interface{}, error) {
+		client, err := h.clusterService.GetClient(clusterID)
+		if err != nil {
+			return e.util, nil
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		u := h.computeUtilization(cctx, client)
+		if u == nil && ok && time.Since(e.at) < 5*time.Minute {
+			u = e.util // keep last good value through a transient failure
+		}
+		utilMu.Lock()
+		utilCache[clusterID] = utilEntry{at: time.Now(), util: u}
+		utilMu.Unlock()
+		return u, nil
+	})
+	u, _ := v.(*models.OverviewUtilization)
+	return u
 }

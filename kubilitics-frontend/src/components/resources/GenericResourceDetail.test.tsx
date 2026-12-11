@@ -4,6 +4,7 @@
  * Covers: loading skeleton, error card, not-found card, custom tabs rendering.
  */
 
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
@@ -174,7 +175,7 @@ function renderWithParams(
     defaultOptions: { queries: { retry: false } },
   });
 
-  return render(
+  const ui = (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[entryPath]}>
         <Routes>
@@ -186,6 +187,7 @@ function renderWithParams(
       </MemoryRouter>
     </QueryClientProvider>
   );
+  return Object.assign(render(ui), { ui });
 }
 
 beforeEach(() => {
@@ -197,6 +199,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  useFeatureFlagsStore.getState().resetFlags();
 });
 
 // ============================================================================
@@ -270,6 +273,9 @@ describe('GenericResourceDetail', () => {
       metadata: { name: 'my-config', namespace: 'default' },
     };
 
+    // Experimental tabs only exist when their flags are on.
+    useFeatureFlagsStore.getState().setFlag('blastRadius', true);
+    useFeatureFlagsStore.getState().setFlag('intelligenceInsights', true);
     renderWithParams();
 
     expect(screen.getByTestId('tab-events')).toBeInTheDocument();
@@ -279,6 +285,17 @@ describe('GenericResourceDetail', () => {
     expect(screen.getByTestId('tab-topology')).toBeInTheDocument();
     expect(screen.getByTestId('tab-blast-radius')).toBeInTheDocument();
     expect(screen.getByTestId('tab-actions')).toBeInTheDocument();
+  });
+
+  it('hides the experimental Blast Radius and Traces tabs by default', () => {
+    useFeatureFlagsStore.getState().resetFlags();
+    mockResource = { metadata: { name: 'my-config', namespace: 'default' } };
+    renderWithParams();
+
+    expect(screen.getByTestId('tab-yaml')).toBeInTheDocument();
+    expect(screen.getByTestId('tab-topology')).toBeInTheDocument();
+    expect(screen.queryByTestId('tab-blast-radius')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tab-traces')).not.toBeInTheDocument();
   });
 
   it('renders custom tabs before standard tabs', () => {

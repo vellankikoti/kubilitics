@@ -17,6 +17,7 @@
  * status cards, custom tabs (overview, etc.), and header actions.
  */
 
+import { useFeatureFlag } from '@/stores/featureFlagsStore';
 import { useState, useCallback, useEffect, ReactNode } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { LucideIcon, Clock, Download, Trash2, Edit, FileCode, GitCompare, Network, Zap, Copy, Loader2, Activity, GitBranch } from 'lucide-react';
@@ -405,6 +406,9 @@ export function GenericResourceDetail<T extends KubernetesResource>({
   // --- Routing & params ---
   const { namespace, name } = useParams();
   const navigate = useNavigate();
+  // Hooks must run before any early return below (loading/error states).
+  const blastRadiusEnabled = useFeatureFlag('blastRadius');
+  const insightsEnabled = useFeatureFlag('intelligenceInsights');
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTab = searchParams.get('tab') || 'overview';
   const [activeTab, setActiveTab] = useState(initialTab);
@@ -705,12 +709,18 @@ export function GenericResourceDetail<T extends KubernetesResource>({
     content: ct.render(ctx),
   }));
 
-  const tabs: TabConfig[] = [...customRendered, ...standardTabs];
+  // Experimental tabs stay hidden unless their feature flag is on.
+  const visibleStandardTabs = standardTabs.filter((t) => {
+    if (t.id === 'blast-radius') return blastRadiusEnabled;
+    if (t.id === 'traces') return insightsEnabled;
+    return true;
+  });
+  const tabs: TabConfig[] = [...customRendered, ...visibleStandardTabs];
 
   // --- Header actions ---
   const defaultHeaderActions: ResourceAction[] = [
     { label: 'Download YAML', icon: Download, variant: 'outline', onClick: handleDownloadYaml, className: 'press-effect' },
-    { label: 'Analyze Impact', icon: Zap, variant: 'outline', onClick: () => navigate(`/intelligence/${namespace}/${normalizeKindForTopology(kind)}/${name}`) },
+    ...(blastRadiusEnabled ? [{ label: 'Analyze Impact', icon: Zap, variant: 'outline' as const, onClick: () => navigate(`/intelligence/${namespace}/${normalizeKindForTopology(kind)}/${name}`) }] : []),
     { label: 'Delete', icon: Trash2, variant: 'destructive', onClick: () => setShowDeleteDialog(true), className: 'press-effect' },
   ];
 
@@ -718,9 +728,9 @@ export function GenericResourceDetail<T extends KubernetesResource>({
   const deleteAction: ResourceAction = { label: 'Delete', icon: Trash2, variant: 'destructive', onClick: () => setShowDeleteDialog(true), className: 'press-effect' };
 
   const actions = headerActionsFn
-    ? [...headerActionsFn(ctx), analyzeImpactAction, deleteAction]
+    ? [...headerActionsFn(ctx), ...(blastRadiusEnabled ? [analyzeImpactAction] : []), deleteAction]
     : extraHeaderActions
-      ? [defaultHeaderActions[0], analyzeImpactAction, ...extraHeaderActions(ctx), deleteAction]
+      ? [defaultHeaderActions[0], ...(blastRadiusEnabled ? [analyzeImpactAction] : []), ...extraHeaderActions(ctx), deleteAction]
       : defaultHeaderActions;
 
   // --- Header metadata ---

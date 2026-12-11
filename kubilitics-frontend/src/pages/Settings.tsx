@@ -1,3 +1,4 @@
+import { ExperimentalFeatures } from '@/components/settings/ExperimentalFeatures';
 import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
@@ -491,6 +492,9 @@ export default function Settings() {
 
       {/* ━━━ Cluster Appearance ━━━ */}
       <ClusterAppearanceSettings />
+
+      {/* ━━━ Experimental features (off by default) ━━━ */}
+      <ExperimentalFeatures />
 
       {/* ━━━ Projects ━━━ */}
       <Card className="overflow-hidden border-none soft-shadow glass-panel">
@@ -1164,7 +1168,7 @@ function AboutSection() {
             { label: 'Product', value: 'Kubilitics' },
             { label: 'Version', value: appVersion },
             { label: 'Platform', value: platformLabel },
-            { label: 'License', value: 'Proprietary' },
+            { label: 'License', value: 'Apache 2.0' },
           ].map(({ label, value }) => (
             <div key={label} className="rounded-lg border border-border/40 bg-muted/15 px-3 py-2.5 text-center">
               <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">{label}</p>

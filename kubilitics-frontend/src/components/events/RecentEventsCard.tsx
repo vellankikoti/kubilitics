@@ -2,6 +2,7 @@
  * RecentEventsCard — compact card showing the last 8 cluster events.
  * Used on the Dashboard for at-a-glance cluster activity.
  */
+import { useFeatureFlag } from '@/stores/featureFlagsStore';
 import { Link } from 'react-router-dom';
 import { Activity, ArrowRight } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
@@ -74,6 +75,7 @@ function EventsSkeleton() {
 /* ─── Main Component ───────────────────────────────────────────────────────── */
 
 export function RecentEventsCard() {
+  const insightsEnabled = useFeatureFlag('intelligenceInsights');
   const { data: events, isLoading } = useEventsQuery({ limit: 8 });
 
   return (
@@ -93,7 +95,7 @@ export function RecentEventsCard() {
             )}
           </div>
           <Link
-            to="/events-intelligence"
+            to={insightsEnabled ? "/events-intelligence" : "/events"}
             className="flex items-center gap-1 text-[11px] font-medium text-primary hover:text-primary/80 transition-colors"
           >
             View All
