@@ -440,6 +440,11 @@ func main() {
 	// Initialize services (cluster repo for persistence)
 	log.Info("Initializing services")
 	clusterService := service.NewClusterService(repo, cfg)
+	// Authoritative per-cluster reachability: probe on a fixed cadence with our
+	// own bounded context rather than inferring it from user-request outcomes.
+	if hm, ok := clusterService.(interface{ StartHealthMonitor(context.Context) }); ok {
+		go hm.StartHealthMonitor(context.Background())
+	}
 
 	// STARTUP-1 completion (Phase 4, docs/PRODUCTION-HARDENING-EXECUTION.md):
 	// Phase 2 bounded LoadClustersFromRepo's per-cluster connection fan-out

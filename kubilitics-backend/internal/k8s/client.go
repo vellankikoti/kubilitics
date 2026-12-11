@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"strings"
 	"context"
 	"errors"
 	"fmt"
@@ -373,6 +374,15 @@ func (c *Client) GetClusterInfo(ctx context.Context) (map[string]interface{}, er
 // health-check latency/failure metrics from the same data, not a second,
 // independently-tracked signal.
 func (c *Client) updateHealth(err error, duration time.Duration) {
+	// The caller abandoning a call (React Query abort, navigation, an
+	// upstream client timeout) is not a health observation: the cluster was
+	// never given a chance to answer. Recording it made a healthy cluster
+	// flip to "Cluster unreachable" with `Get ".../nodes?limit=500": context
+	// canceled` every time the dashboard's parallel requests were cancelled.
+	// The circuit breaker already ignores these (REL-5); health must agree.
+	if isCallerCancellation(err) {
+		return
+	}
 	clusterID := ""
 	if c.circuitBreaker != nil {
 		clusterID = c.circuitBreaker.clusterID
@@ -427,6 +437,21 @@ func NewClientForTest(clientset kubernetes.Interface) *Client {
 		lastSuccessTime: time.Now(),
 	}
 	return client
+}
+
+// isCallerCancellation reports whether err is the caller abandoning the call
+// (context.Canceled, possibly wrapped by net/http's url.Error or client-go's
+// rate limiter). A flattened string match covers errors that lost their chain
+// through fmt.Errorf("%v") further down the stack. DeadlineExceeded is NOT
+// included: a per-call timeout is a genuine "cluster too slow" signal.
+func isCallerCancellation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return strings.HasSuffix(err.Error(), "context canceled")
 }
 
 // isAPIServerAnswer reports whether err is a definitive 4xx response from a

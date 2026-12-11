@@ -56,3 +56,14 @@ describe('sumActivePodRequests', () => {
     expect(t.unparseableRequests).toBe(1);
   });
 });
+
+describe('sumNodeCapacity memCapacityBytes', () => {
+  it('reports raw node capacity separately from allocatable', () => {
+    const t = sumNodeCapacity([
+      { status: { capacity: { memory: '100Gi', cpu: '8' }, allocatable: { memory: '92Gi', cpu: '7' } } },
+      { status: { capacity: { memory: '100Gi', cpu: '8' }, allocatable: { memory: '92Gi', cpu: '7' } } },
+    ]);
+    expect(t.memBytes).toBe(184 * 1024 ** 3);
+    expect(t.memCapacityBytes).toBe(200 * 1024 ** 3);
+  });
+});

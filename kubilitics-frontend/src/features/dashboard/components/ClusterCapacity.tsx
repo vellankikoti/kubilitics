@@ -279,7 +279,7 @@ export const ClusterCapacity = () => {
       usedPods: aPods, totalPods: tPods, podPct: pct(aPods, tPods),
       totalCpu: tCpu, reservedCpu: rCpu, usedCpu: usedCpuMillis,
       reservedCpuPct: pct(rCpu, tCpu), usedCpuPct,
-      totalMem: tMem, reservedMem: rMem, usedMem: usedMemBytes,
+      totalMem: tMem, capacityMem: totals.memCapacityBytes, reservedMem: rMem, usedMem: usedMemBytes,
       reservedMemPct: pct(rMem, tMem), usedMemPct,
       hasMetrics,
       cpuUnknown, memUnknown,
@@ -415,7 +415,12 @@ export const ClusterCapacity = () => {
                   <div className="space-y-1">
                     <p className="font-semibold">Memory Capacity</p>
                     {cap.memUnknown && <p className="text-amber-600">{memUnknownNote}</p>}
-                    <p><strong>Total:</strong> {formatMemory(cap.totalMem)}</p>
+                    <p><strong>Allocatable (schedulable):</strong> {formatMemory(cap.totalMem)}</p>
+                    {cap.capacityMem > cap.totalMem && (
+                      <p className="text-muted-foreground">
+                        Node capacity: {formatMemory(cap.capacityMem)} — {formatMemory(cap.capacityMem - cap.totalMem)} is held back by the kubelet and OS, so tools that report raw capacity (e.g. Headlamp) show a larger total.
+                      </p>
+                    )}
                     <p><strong>Reserved:</strong> {formatMemory(cap.reservedMem)} ({cap.reservedMemPct}%)</p>
                     {cap.hasMetrics
                       ? <p><strong>Used:</strong> {formatMemory(cap.usedMem)} ({cap.usedMemPct}%)</p>

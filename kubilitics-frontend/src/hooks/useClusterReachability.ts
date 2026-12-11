@@ -2,7 +2,7 @@
 // now." Wraps clusterPresenceStore — does not duplicate its data in a
 // second store. See docs/superpowers/specs/2026-10-12-cluster-connection-state-design.md
 // for the precedence table this implements.
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useClusterPresenceStore } from '@/stores/clusterPresenceStore';
 import type { RegisteredCluster, ConnectedCluster } from '@/types/resilient';
@@ -39,7 +39,16 @@ function deriveReachability(
   };
 }
 
-export function useClusterReachability(clusterId: string | undefined): ClusterReachability {
+/**
+ * How long a previously-connected cluster must stay continuously unreachable
+ * before the UI stops treating it as connected. One failed probe or aborted
+ * request must not blank the dashboard (and disable its queries): the backend
+ * probes every 15s, so two consecutive missed probes (~30s) is a real outage.
+ * A cluster that has never connected in this session is reported immediately.
+ */
+export const UNREACHABLE_GRACE_MS = 20_000;
+
+function useRawReachability(clusterId: string | undefined): ClusterReachability {
   return useClusterPresenceStore(
     useShallow((s) => {
       if (!clusterId) return { status: 'unknown' } as const;
@@ -48,6 +57,36 @@ export function useClusterReachability(clusterId: string | undefined): ClusterRe
       return deriveReachability(connected ?? registered);
     })
   );
+}
+
+export function useClusterReachability(clusterId: string | undefined): ClusterReachability {
+  const raw = useRawReachability(clusterId);
+  const lastConnected = useRef<{ id: string | undefined; value: ClusterReachability | null }>({
+    id: clusterId,
+    value: null,
+  });
+  const [graceExpired, setGraceExpired] = useState(false);
+
+  if (lastConnected.current.id !== clusterId) {
+    lastConnected.current = { id: clusterId, value: null };
+  }
+  if (raw.status === 'connected') {
+    lastConnected.current.value = raw;
+  }
+
+  const holding = raw.status === 'unreachable' && lastConnected.current.value !== null && !graceExpired;
+
+  useEffect(() => {
+    if (raw.status !== 'unreachable') {
+      setGraceExpired(false);
+      return;
+    }
+    if (lastConnected.current.value === null) return;
+    const t = setTimeout(() => setGraceExpired(true), UNREACHABLE_GRACE_MS);
+    return () => clearTimeout(t);
+  }, [raw.status, clusterId]);
+
+  return holding ? (lastConnected.current.value as ClusterReachability) : raw;
 }
 
 export function useAllClusterReachability(): Record<string, ClusterReachability> {
