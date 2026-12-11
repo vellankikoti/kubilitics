@@ -1,8 +1,10 @@
 name: Semgrep PR Scan
 
 on:
+  push:
+    branches: [develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 permissions:
   contents: read

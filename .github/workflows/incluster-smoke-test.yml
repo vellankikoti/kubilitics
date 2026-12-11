@@ -1,8 +1,10 @@
 name: In-Cluster Smoke Test
 
 on:
+  push:
+    branches: [develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - 'deploy/**'
       - 'kubilitics-backend/**'

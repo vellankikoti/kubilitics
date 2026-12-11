@@ -1,6 +1,8 @@
 name: Contract Testing
 
 on:
+  push:
+    branches: [develop]
   pull_request:
     branches:
       - main

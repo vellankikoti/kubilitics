@@ -4,6 +4,8 @@ name: Integration Tests
 # They run on PRs to main/develop and on manual dispatch only.
 # Do NOT run on every push to main — that is handled by unit/component CIs.
 on:
+  push:
+    branches: [develop]
   pull_request:
     branches:
       - main
