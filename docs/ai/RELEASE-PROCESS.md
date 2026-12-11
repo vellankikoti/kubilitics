@@ -3,12 +3,28 @@
 ## Current state (keep this line updated)
 
 ```
-CURRENT PUBLISHED RELEASE: v1.2.4 (2026-10-11, published on BOTH
-  vellankikoti/kubilitics and kubilitics/kubilitics — upstream was synced
-  to origin's main and both repos' release.yml ran green independently)
-NEXT RELEASE: v1.2.5 (patch) — do not jump to v1.3.0 without an explicit,
-  genuinely-new-capability reason approved by the project owner.
+CURRENT PUBLISHED RELEASE: v1.2.7 (2026-12-11)
+BRANCH MODEL: two long-lived branches only — `develop` and `main`.
 ```
+
+## Branch model (since 2026-12-11)
+
+1. All work lands on `develop` first (push, or short-lived feature branch
+   PR into `develop`; delete the feature branch after merge). CI runs on
+   every push/PR to `develop`.
+2. Build and test on `develop`: CI green, plus a real artifact build when
+   the change is user-facing (see `docs/ai/TESTING.md`).
+3. To release: `./scripts/bump-version.sh X.Y.Z` on `develop`,
+   `./scripts/pre-release-check.sh X.Y.Z`, write
+   `docs/releases/vX.Y.Z-RELEASE-REPORT.md`, then open a PR
+   `develop` -> `main` and merge it (merge commit).
+4. Tag `vX.Y.Z` on the `main` merge commit and push the tag — that is what
+   triggers `release.yml` (signed artifacts), `charts-publish.yml`, and
+   the post-release distribution. Merging to `main` alone releases nothing.
+5. After the release, fast-forward `develop` to `main` so they match.
+6. No other long-lived branches. Archive of the pre-2026-12-11 branches:
+   `~/kubilitics-archive/kubilitics-all-branches-2026-12-11.bundle`
+   (local only; restore with `git clone <bundle>`).
 
 ## Versioning policy
 

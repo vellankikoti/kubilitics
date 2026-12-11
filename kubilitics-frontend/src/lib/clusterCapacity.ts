@@ -17,7 +17,14 @@ export interface NodeLike {
 export interface NodeCapacityTotals {
   nodeCount: number;
   cpuMillis: number;
+  /** Sum of node ALLOCATABLE memory (what pods can actually use). */
   memBytes: number;
+  /**
+   * Sum of node CAPACITY memory (total installed, before kubelet/system
+   * reservations). Other tools (Headlamp, `kubectl describe node` Capacity)
+   * report this figure, so surfacing both explains why totals differ.
+   */
+  memCapacityBytes: number;
   /** Nodes whose allocatable (and capacity fallback) CPU could not be parsed. */
   nodesMissingCpu: number;
   /** Nodes whose allocatable (and capacity fallback) memory could not be parsed. */
@@ -31,6 +38,7 @@ export function sumNodeCapacity(nodes: readonly NodeLike[]): NodeCapacityTotals 
     nodeCount: nodes.length,
     cpuMillis: 0,
     memBytes: 0,
+    memCapacityBytes: 0,
     nodesMissingCpu: 0,
     nodesMissingMem: 0,
     badMemSamples: [],
@@ -46,6 +54,9 @@ export function sumNodeCapacity(nodes: readonly NodeLike[]): NodeCapacityTotals 
       t.nodesMissingMem++;
       if (t.badMemSamples.length < 5) t.badMemSamples.push(String(alloc.memory ?? cap.memory));
     } else t.memBytes += mem;
+    const capMem = parseK8sQuantityToBytes(cap.memory ?? null);
+    // Capacity is never below allocatable; fall back to allocatable if unreadable.
+    t.memCapacityBytes += capMem ?? mem ?? 0;
   }
   return t;
 }

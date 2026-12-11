@@ -4,6 +4,8 @@ name: Helm Chart CI
 # charts-publish.yml (tag-triggered, signed OCI push to ghcr.io).
 
 on:
+  push:
+    branches: [develop]
   pull_request:
     branches:
       - main

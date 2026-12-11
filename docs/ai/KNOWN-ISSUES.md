@@ -1681,3 +1681,9 @@ Not audited live (no fixtures / CRD-backed): VPA, DeviceClasses, ResourceSlices,
 Also removed: Ingresses "TLS Expiring" (hardcoded 0, never computed). ReplicaSets "Mismatched" now counts the same rows its click selects;
 legacy `kubernetes.io/dockercfg` Secrets now count under "Docker Config" in both modes.
 To exercise the >5000 path on a small cluster: `VITE_FULL_LIST_LIMIT=1 npx vite` (backend unchanged).
+
+## 2026-12-11 — Dashboard "Cluster unreachable" flapping on healthy clusters (P0) — FIXED on develop
+- **Symptom:** landing dashboard randomly shows "Cluster unreachable — Get ".../api/v1/nodes?limit=500": context canceled" (or "client rate limiter Wait returned an error: context canceled"), clears by itself, returns. Worst on large clusters where the dashboard fires many parallel requests.
+- **Root cause:** reachability was a side effect of the last request's outcome. `Client.updateHealth` recorded `context.Canceled` (a browser/React-Query abort) as a cluster failure — the circuit breaker already ignored it (REL-5) but health did not. Nothing else probed the cluster, so a poisoned state stayed until some later request happened to succeed.
+- **Fix:** (1) `updateHealth` ignores caller cancellation; (2) `StartHealthMonitor` probes every client every 15s with its own bounded context (authoritative, self-healing, drives breaker half-open); (3) `useClusterReachability` holds a previously-connected cluster as connected for 20s of continuous unreachable before the UI blanks.
+- **Memory discrepancy vs Headlamp:** Kubilitics totals node *allocatable* memory; Headlamp reports node *capacity*. Reported pairs (2847.8 vs 3083.45, 2412 vs 2612) have the same ratio (0.9236), consistent with a fixed kubelet/system reservation per node. The tooltip now shows both. UNVERIFIED against those clusters — confirm with `kubectl get nodes -o custom-columns=N:.metadata.name,CAP:.status.capacity.memory,ALLOC:.status.allocatable.memory`.
