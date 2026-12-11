@@ -406,6 +406,9 @@ export function GenericResourceDetail<T extends KubernetesResource>({
   // --- Routing & params ---
   const { namespace, name } = useParams();
   const navigate = useNavigate();
+  // Hooks must run before any early return below (loading/error states).
+  const blastRadiusEnabled = useFeatureFlag('blastRadius');
+  const insightsEnabled = useFeatureFlag('intelligenceInsights');
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTab = searchParams.get('tab') || 'overview';
   const [activeTab, setActiveTab] = useState(initialTab);
@@ -601,8 +604,6 @@ export function GenericResourceDetail<T extends KubernetesResource>({
   const statusCards = buildStatusCards ? buildStatusCards(ctx) : [];
 
   // --- Standard tabs ---
-  const blastRadiusEnabled = useFeatureFlag('blastRadius');
-  const insightsEnabled = useFeatureFlag('intelligenceInsights');
   const standardTabs: TabConfig[] = [
     {
       id: 'events',

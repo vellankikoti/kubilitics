@@ -175,7 +175,7 @@ function renderWithParams(
     defaultOptions: { queries: { retry: false } },
   });
 
-  return render(
+  const ui = (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[entryPath]}>
         <Routes>
@@ -187,6 +187,7 @@ function renderWithParams(
       </MemoryRouter>
     </QueryClientProvider>
   );
+  return Object.assign(render(ui), { ui });
 }
 
 beforeEach(() => {
