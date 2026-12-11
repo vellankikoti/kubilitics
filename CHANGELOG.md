@@ -5,6 +5,19 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.8] - 2026-12-11
+
+
+### Fixed
+
+- Stop cancelled requests marking healthy clusters unreachable; probe health independently by @vellankikoti ([1b1e2bd](https://github.com/vellankikoti/kubilitics/commit/1b1e2bd555dedae06dc71bdbdc0c786fe98eadc7))
+
+
+### Misc
+
+- Regenerate for v1.2.7 by @vellankikoti ([40f7afd](https://github.com/vellankikoti/kubilitics/commit/40f7afd6e030f8e647e8855fbf821e13d6362422))
+- Bump version to 1.2.8 and add release report by @vellankikoti ([481d908](https://github.com/vellankikoti/kubilitics/commit/481d908ba0da0cb830fb132638fae7f1a1c76df2))
+
 ## [1.2.7] - 2026-12-11
 
 
