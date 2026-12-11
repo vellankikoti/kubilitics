@@ -1,17 +1,20 @@
 {
   "name": "kubilitics-frontend",
   "private": true,
-  "version": "1.2.8",
+  "version": "1.2.9",
   "type": "module",
   "overrides": {
     "monaco-editor": {
-      "dompurify": "3.4.17"
+      "dompurify": "3.5.0"
     },
     "postcss-selector-parser": "7.1.6",
     "@storybook/addon-essentials": {
       "uuid": "13.0.2"
     },
-    "cross-spawn": "7.1.2"
+    "cross-spawn": "7.1.2",
+    "@joshwooding/vite-plugin-react-docgen-typescript": {
+      "glob": "^14.0.6"
+    }
   },
   "scripts": {
     "dev": "vite",
@@ -38,7 +41,7 @@
     "@codemirror/view": "^6.39.12",
     "@fontsource-variable/inter": "^5.2.8",
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
-    "@hookform/resolvers": "^3.10.0",
+    "@hookform/resolvers": "^5.2.2",
     "@lezer/highlight": "^1.2.3",
     "@monaco-editor/react": "^4.7.0",
     "@radix-ui/react-accordion": "^1.2.11",
@@ -83,22 +86,22 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "date-fns": "^3.6.0",
-    "dompurify": "^3.4.5",
+    "dompurify": "^3.5.0",
     "elkjs": "^0.11.0",
     "embla-carousel-react": "^8.6.0",
     "framer-motion": "^12.23.26",
     "gif.js": "^0.2.0",
     "gsap": "^3.12.0",
     "html-to-image": "^1.11.13",
-    "i18next": "^25.8.10",
+    "i18next": "^26.3.4",
     "i18next-browser-languagedetector": "^8.2.1",
-    "i18next-http-backend": "^4.0.2",
+    "i18next-http-backend": "^4.0.4",
     "input-otp": "^1.4.2",
     "js-yaml": "^4.1.1",
     "jspdf": "^4.2.1",
     "lodash": "^4.18.0",
     "lucide-react": "^0.462.0",
-    "minimatch": "^9.0.7",
+    "minimatch": "^11.0.12",
     "monaco-editor": "^0.55.1",
     "next-themes": "^0.3.0",
     "pako": "^2.1.0",
@@ -109,7 +112,7 @@
     "react-i18next": "^16.5.4",
     "react-markdown": "^10.1.0",
     "react-resizable-panels": "^2.1.9",
-    "react-router-dom": "^7.18.0",
+    "react-router-dom": "^7.18.5",
     "recharts": "^2.15.4",
     "remark-gfm": "^4.0.1",
     "seedrandom": "^3.0.5",
@@ -119,7 +122,7 @@
     "uuid": "^13.0.0",
     "vaul": "^0.9.9",
     "web-vitals": "^5.1.0",
-    "zod": "^3.25.76",
+    "zod": "^4.6.7",
     "zustand": "^5.0.9"
   },
   "devDependencies": {
@@ -157,8 +160,8 @@
     "storybook": "^8.6.14",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.8.3",
-    "typescript-eslint": "^8.38.0",
-    "vite": "^6.4.4",
-    "vitest": "^4.1.11"
+    "typescript-eslint": "^8.75.0",
+    "vite": "^6.4.5",
+    "vitest": "^4.1.12"
   }
 }
