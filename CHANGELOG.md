@@ -5,6 +5,19 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.9] - 2026-12-11
+
+
+### Fixed
+
+- Resolve 26 Dependabot and 33 code-scanning dependency alerts by @vellankikoti ([51887da](https://github.com/vellankikoti/kubilitics/commit/51887da9b8f7fce7ed0013974ce4e2cf9efa5a08))
+
+
+### Misc
+
+- Regenerate for v1.2.8 by @vellankikoti ([451a677](https://github.com/vellankikoti/kubilitics/commit/451a677f33bd64d96634398d2a48847be59d35da))
+- Bump version to 1.2.9 and add release report by @vellankikoti ([24833a2](https://github.com/vellankikoti/kubilitics/commit/24833a29a2b48d4f7aca06149ece46ca3ac4aa86))
+
 ## [1.2.8] - 2026-12-11
 
 
