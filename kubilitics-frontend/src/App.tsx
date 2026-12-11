@@ -1,3 +1,4 @@
+import { FeatureRoute } from '@/components/FeatureRoute';
 import { Suspense, lazy, useState, useEffect, type ReactNode } from "react";
 import { clearClusterScopedQueries } from '@/lib/clusterSwitch';
 import { useAppZoom } from "@/hooks/useAppZoom";
@@ -754,22 +755,22 @@ const App = () => (
                         <Route path="/fleet/xray/dr" element={<DRReadinessView />} />
 
                         {/* Intelligence Layer */}
-                        <Route path="/health" element={<HealthDashboard />} />
-                        <Route path="/health/issues/:insightId" element={<HealthIssueDetail />} />
-                        <Route path="/risk-ranking" element={<RiskRanking />} />
-                        <Route path="/spof-inventory" element={<SPOFInventory />} />
-                        <Route path="/report-schedules" element={<ReportSchedules />} />
-                        <Route path="/events-intelligence" element={<EventsIntelligence />} />
-                        <Route path="/traces" element={<TracesPage />} />
-                        <Route path="/clusters/:clusterId/setup/observability" element={<SetupObservability />} />
-                        <Route path="/intelligence/:namespace/:kind/:name" element={<IntelligenceWorkspace />} />
+                        <Route path="/health" element={<FeatureRoute flag="intelligenceInsights"><HealthDashboard /></FeatureRoute>} />
+                        <Route path="/health/issues/:insightId" element={<FeatureRoute flag="intelligenceInsights"><HealthIssueDetail /></FeatureRoute>} />
+                        <Route path="/risk-ranking" element={<FeatureRoute flag="intelligenceInsights"><RiskRanking /></FeatureRoute>} />
+                        <Route path="/spof-inventory" element={<FeatureRoute flag="intelligenceInsights"><SPOFInventory /></FeatureRoute>} />
+                        <Route path="/report-schedules" element={<FeatureRoute flag="intelligenceInsights"><ReportSchedules /></FeatureRoute>} />
+                        <Route path="/events-intelligence" element={<FeatureRoute flag="intelligenceInsights"><EventsIntelligence /></FeatureRoute>} />
+                        <Route path="/traces" element={<FeatureRoute flag="intelligenceInsights"><TracesPage /></FeatureRoute>} />
+                        <Route path="/clusters/:clusterId/setup/observability" element={<FeatureRoute flag="intelligenceInsights"><SetupObservability /></FeatureRoute>} />
+                        <Route path="/intelligence/:namespace/:kind/:name" element={<FeatureRoute flag="blastRadius"><IntelligenceWorkspace /></FeatureRoute>} />
 
                         {/* Pillar 3: What-If Simulation */}
-                        <Route path="/simulation" element={<SimulationPage />} />
+                        <Route path="/simulation" element={<FeatureRoute flag="intelligenceInsights"><SimulationPage /></FeatureRoute>} />
 
                         {/* Pillar 4: Auto-Pilot */}
-                        <Route path="/auto-pilot" element={<AutoPilotDashboard />} />
-                        <Route path="/auto-pilot/config" element={<AutoPilotConfig />} />
+                        <Route path="/auto-pilot" element={<FeatureRoute flag="intelligenceInsights"><AutoPilotDashboard /></FeatureRoute>} />
+                        <Route path="/auto-pilot/config" element={<FeatureRoute flag="intelligenceInsights"><AutoPilotConfig /></FeatureRoute>} />
 
                         <Route path="/settings" element={<SettingsPage />} />
                         <Route path="/settings/ai" element={<AISettingsPage />} />

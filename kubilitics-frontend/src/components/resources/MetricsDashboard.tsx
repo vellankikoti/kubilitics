@@ -54,6 +54,8 @@ interface ResourceMetrics {
   cpu: MetricDataPoint[];
   memory: MetricDataPoint[];
   network: { time: string; ts: number; in: number; out: number }[];
+  /** Unit the network points are expressed in (auto-scaled: B/s, KB/s, MB/s, GB/s). */
+  networkUnit?: string;
 }
 
 /** Optional pod spec for computing usage vs limits (same as Containers tab). */
@@ -200,15 +202,34 @@ function computeNetworkRates(
     if (dt <= 0) continue;
     const rxDelta = Math.max(0, (curr.network_rx ?? 0) - (prev.network_rx ?? 0));
     const txDelta = Math.max(0, (curr.network_tx ?? 0) - (prev.network_tx ?? 0));
-    // Convert to KB/s
+    // bytes/s — scaled to a readable unit by scaleNetworkRates
     result.push({
       time: formatAxisTick(curr.ts, rangeValue),
       ts: curr.ts,
-      in: (rxDelta / 1024) / dt,
-      out: (txDelta / 1024) / dt,
+      in: rxDelta / dt,
+      out: txDelta / dt,
     });
   }
   return result;
+}
+
+const RATE_UNITS = ['B/s', 'KB/s', 'MB/s', 'GB/s'] as const;
+
+/**
+ * Express every point in ONE auto-chosen unit (picked from the peak value) so
+ * the chart axis, tooltip, summary and "Avg" all agree. Previously the chart
+ * was hard-coded KB/s while the card above showed cumulative GB, so a busy
+ * workload read as "5,000,000 KB/s" next to "1.2 GB" and users lost the metric.
+ */
+export function scaleNetworkRates(points: { time: string; ts: number; in: number; out: number }[]): {
+  points: { time: string; ts: number; in: number; out: number }[];
+  unit: string;
+} {
+  const peak = points.reduce((m, p) => Math.max(m, p.in, p.out), 0);
+  let idx = 0;
+  while (idx < RATE_UNITS.length - 1 && peak / Math.pow(1024, idx) >= 1024) idx++;
+  const div = Math.pow(1024, idx);
+  return { points: points.map((p) => ({ ...p, in: p.in / div, out: p.out / div })), unit: RATE_UNITS[idx] };
 }
 
 const TIME_RANGES = [
@@ -271,10 +292,10 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
       memPoints = [{ time: timeStr, ts: nowTs, value: memVal }];
     }
 
-    // Network I/O — compute rates (KB/s) from cumulative values
-    const networkPoints = computeNetworkRates(filteredHistory, timeRange);
+    // Network I/O — rates from cumulative values, in one auto-scaled unit
+    const scaledNet = scaleNetworkRates(computeNetworkRates(filteredHistory, timeRange));
 
-    return { cpu: cpuPoints, memory: memPoints, network: networkPoints };
+    return { cpu: cpuPoints, memory: memPoints, network: scaledNet.points, networkUnit: scaledNet.unit };
   }, [summary, filteredHistory, timeRange]);
 
   useEffect(() => {
@@ -385,7 +406,8 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
   const cumulativeRxFormatted = formatBytes(cumulativeRxBytes);
   const cumulativeTxFormatted = formatBytes(cumulativeTxBytes);
   const cumulativeTotalFormatted = formatBytes(cumulativeRxBytes + cumulativeTxBytes);
-  // Average rate in KB/s from chart points
+  // Average rate from chart points, in the chart's unit (metrics.networkUnit)
+  const networkUnit = metrics?.networkUnit ?? 'KB/s';
   const avgRateIn = metrics?.network?.length ? metrics.network.reduce((s, d) => s + d.in, 0) / metrics.network.length : 0;
   const avgRateOut = metrics?.network?.length ? metrics.network.reduce((s, d) => s + d.out, 0) / metrics.network.length : 0;
   const podUsageCpuDisplay = formatCpuMillicores(currentCpu);
@@ -662,7 +684,7 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
                           <Network className="h-5 w-5 text-green-500" />
                         </div>
                         <div>
-                          <p className="text-sm text-muted-foreground">Network I/O</p>
+                          <p className="text-sm text-muted-foreground">Network I/O (total transferred)</p>
                           <p className="text-2xl font-semibold tabular-nums">{cumulativeTotalFormatted}</p>
                         </div>
                       </div>
@@ -883,7 +905,7 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
               <Card className="rounded-xl border border-border/50 shadow-sm overflow-hidden">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-base">Network I/O</CardTitle>
-                  <CardDescription>Inbound / outbound throughput (KB/s)</CardDescription>
+                  <CardDescription>Inbound / outbound throughput ({networkUnit})</CardDescription>
                 </CardHeader>
                 <CardContent>
                   {metrics.network.length === 0 ? (
@@ -929,7 +951,7 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
                     <Network className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
                     <span>Rx <strong className="text-foreground">↓{cumulativeRxFormatted}</strong></span>
                     <span>Tx <strong className="text-foreground">↑{cumulativeTxFormatted}</strong></span>
-                    <span>Avg <strong className="text-foreground">{(avgRateIn + avgRateOut).toFixed(1)} KB/s</strong></span>
+                    <span>Avg <strong className="text-foreground">{(avgRateIn + avgRateOut).toFixed(1)} {networkUnit}</strong></span>
                   </div>
                 )}
               </div>
@@ -1117,7 +1139,7 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
               </div>
               <div className="rounded-lg border border-border/40 bg-card/50 p-3 text-center">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Avg Rate</p>
-                <p className="text-lg font-bold tabular-nums text-foreground">{(avgRateIn + avgRateOut).toFixed(1)} KB/s</p>
+                <p className="text-lg font-bold tabular-nums text-foreground">{(avgRateIn + avgRateOut).toFixed(1)} {networkUnit}</p>
               </div>
               <div className="rounded-lg border border-border/40 bg-card/50 p-3 text-center">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Direction</p>
@@ -1129,7 +1151,7 @@ export function MetricsDashboard({ resourceType, resourceName, namespace, podRes
 
             <Card className="rounded-xl border border-border/50 shadow-sm overflow-hidden">
               <CardHeader className="pb-2">
-                <CardTitle className="text-base">Network Throughput (KB/s)</CardTitle>
+                <CardTitle className="text-base">Network Throughput ({networkUnit})</CardTitle>
                 <CardDescription>Transfer rate over time. Spikes may indicate backups, deployments, or attacks.</CardDescription>
               </CardHeader>
               <CardContent>

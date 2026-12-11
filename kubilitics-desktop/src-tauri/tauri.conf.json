@@ -30,8 +30,8 @@
     "resources": [],
     "copyright": "© 2026 Kubilitics",
     "category": "DeveloperTool",
-    "shortDescription": "The Kubernetes OS",
-    "longDescription": "Making Kubernetes finally human-friendly",
+    "shortDescription": "Desktop app for exploring and operating Kubernetes clusters",
+    "longDescription": "Kubilitics is a desktop application for exploring and operating Kubernetes clusters: live resource lists, workload details, logs, terminal, metrics and topology.",
     "macOS": {
       "signingIdentity": null,
       "providerShortName": null,

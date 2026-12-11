@@ -3,6 +3,7 @@
  * data for a specific Kubernetes resource. Designed to be embedded inside
  * GenericResourceDetail's tab system.
  */
+import { useFeatureFlag } from '@/stores/featureFlagsStore';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, ExternalLink, Loader2 } from 'lucide-react';
@@ -72,14 +73,15 @@ export function ResourceEventsTab({
   };
 
   // Build link to Events Intelligence page with pre-applied filters
+  const insightsEnabled = useFeatureFlag('intelligenceInsights');
   const eventsIntelligenceLink = useMemo(() => {
     const searchParams = new URLSearchParams();
     if (namespace) searchParams.set('namespace', namespace);
     if (resourceKind) searchParams.set('kind', resourceKind);
     if (resourceName) searchParams.set('name', resourceName);
     const qs = searchParams.toString();
-    return `/events-intelligence${qs ? `?${qs}` : ''}`;
-  }, [namespace, resourceKind, resourceName]);
+    return `${insightsEnabled ? '/events-intelligence' : '/events'}${qs ? `?${qs}` : ''}`;
+  }, [namespace, resourceKind, resourceName, insightsEnabled]);
 
   return (
     <>

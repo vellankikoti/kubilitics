@@ -473,6 +473,12 @@ export const ClusterCapacity = () => {
                       {cap.memUnknown ? `${formatMemory(cap.reservedMem)} reserved` : `${formatMemory(cap.reservedMem)} / ${formatMemory(cap.totalMem)}`}
                     </span>
                   </div>
+                  {!cap.memUnknown && cap.capacityMem > cap.totalMem && (
+                    <p className="text-[10px] text-muted-foreground">
+                      of {formatMemory(cap.totalMem)} allocatable · {formatMemory(cap.capacityMem)} node capacity
+                      (the {formatMemory(cap.capacityMem - cap.totalMem)} difference is held back by the kubelet/OS; Headlamp shows raw capacity)
+                    </p>
+                  )}
                   <Progress
                     value={cap.memUnknown ? 0 : cap.reservedMemPct}
                     className="h-1.5 bg-muted/50"

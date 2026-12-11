@@ -1,3 +1,4 @@
+import { useFeatureFlag } from '@/stores/featureFlagsStore';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import {
@@ -689,6 +690,7 @@ function SidebarContent({
   // Persisted state from UI store
   const expandedCategories = useUIStore((s) => s.expandedResourceCategories);
   const isResourcesSectionOpen = useUIStore((s) => s.isResourcesSectionOpen);
+  const intelligenceEnabled = useFeatureFlag('intelligenceInsights');
   const isIntelligenceSectionOpen = useUIStore((s) => s.isIntelligenceSectionOpen);
   const toggleResourceCategory = useUIStore((s) => s.toggleResourceCategory);
   const setResourcesSectionOpen = useUIStore((s) => s.setResourcesSectionOpen);
@@ -875,7 +877,8 @@ function SidebarContent({
         </AnimatePresence>
       </div>
 
-      {/* Intelligence — collapsible section for health, risk, SPOF, simulation, auto-pilot, reports */}
+      {/* Intelligence — EXPERIMENTAL, hidden unless the intelligenceInsights flag is on */}
+      {intelligenceEnabled && (
       <div className="space-y-1">
         <div className="flex items-center gap-2.5 px-2 pt-3 pb-1.5">
           <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-200/80 to-slate-200/80 dark:via-slate-700/80 dark:to-slate-700/80" />
@@ -944,6 +947,7 @@ function SidebarContent({
           )}
         </AnimatePresence>
       </div>
+      )}
 
       {/* Recent Resources — bottom of scrollable area, non-intrusive */}
       <RecentResources />
