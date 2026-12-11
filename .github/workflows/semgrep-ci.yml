@@ -11,7 +11,7 @@ permissions:
   security-events: write
 
 concurrency:
-  group: semgrep-ci-${{ github.event.pull_request.number }}
+  group: semgrep-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
             --config .semgrep/ \
             --sarif \
             -o semgrep-pr-results.sarif \
-            --baseline-commit ${{ github.event.pull_request.base.sha }} \
+            --baseline-commit ${{ github.event.pull_request.base.sha || github.event.before }} \
             .
         env:
           SEMGREP_RULES: auto
