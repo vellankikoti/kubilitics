@@ -5,6 +5,24 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-11
+
+
+### Added
+
+- Experimental feature flags, truthful capacity/metrics, honest README by @vellankikoti ([a4e2d24](https://github.com/vellankikoti/kubilitics/commit/a4e2d243febb8f6a7f7a523171d216992e2f4cf5))
+
+
+### Fixed
+
+- Call feature-flag hooks before early returns in GenericResourceDetail by @vellankikoti ([c53eac7](https://github.com/vellankikoti/kubilitics/commit/c53eac753f230eb4fd9d37d9310e352b487ee700))
+
+
+### Misc
+
+- Regenerate for v1.2.9 by @vellankikoti ([b713714](https://github.com/vellankikoti/kubilitics/commit/b713714589de41096f1a2b4d271321af480a5636))
+- Bump version to 1.3.0 and add release report by @vellankikoti ([95b0f12](https://github.com/vellankikoti/kubilitics/commit/95b0f1237d18a772abd5afe6e200131818928226))
+
 ## [1.2.9] - 2026-12-11
 
 
