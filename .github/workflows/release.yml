@@ -245,7 +245,16 @@ jobs:
           # outright with "directory does not exist" on a macos-15 runner.
           mkdir -p "$HOME/.cargo/bin"
           if [[ "$ASSET" == *.zip ]]; then
-            unzip -o /tmp/tauri-cli-archive -d /tmp/tauri-cli
+            # The windows-latest image no longer ships `unzip` in Git Bash
+            # (v1.2.9 run: "unzip: command not found", exit 127). Prefer unzip
+            # when present, otherwise 7-Zip (preinstalled on the runner; it is a
+            # native .exe so it needs Windows paths, hence cygpath).
+            mkdir -p /tmp/tauri-cli
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -o /tmp/tauri-cli-archive -d /tmp/tauri-cli
+            else
+              7z x -y "$(cygpath -w /tmp/tauri-cli-archive)" -o"$(cygpath -w /tmp/tauri-cli)"
+            fi
             cp /tmp/tauri-cli/cargo-tauri* "$HOME/.cargo/bin/"
           else
             tar xzf /tmp/tauri-cli-archive -C "$HOME/.cargo/bin/"
