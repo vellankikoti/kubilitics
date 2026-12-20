@@ -5,6 +5,25 @@ All notable changes to Kubilitics will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-20
+
+
+### Fixed
+
+- One formatter and one parser for every memory/CPU/storage quantity by @vellankikoti ([df8ebae](https://github.com/vellankikoti/kubilitics/commit/df8ebae6c5e1253b6648b4da3dd5418c3e7e58fe))
+- Bump go-openapi/swag to 0.27.1 (Dependabot #114) by @vellankikoti ([a526926](https://github.com/vellankikoti/kubilitics/commit/a526926948c257284f1f5aa3d5ee224e0f7cb4b5))
+
+
+### Misc
+
+- Regenerate for v1.3.1 by @vellankikoti ([59c059c](https://github.com/vellankikoti/kubilitics/commit/59c059c8c9c1cc51d67c303b9afa53ac62ead027))
+- Bump version to 1.3.2 and add release report by @vellankikoti ([accb1ea](https://github.com/vellankikoti/kubilitics/commit/accb1eae8c064b10f0d951500afb8416b0f69bbe))
+
+
+### Tests
+
+- Wait for the handler before asserting Flush in TestAuditLog_PassesThroughFlusher by @vellankikoti ([1a83852](https://github.com/vellankikoti/kubilitics/commit/1a838525a43e5acb27b6c422c217b60e035853a5))
+
 ## [1.3.1] - 2026-12-19
 
 
