@@ -20,8 +20,8 @@ Kubilitics is a **desktop application**. It is validated against real clusters w
 
 | | |
 |---|---|
-| **macOS (Apple silicon)** | Tested. This is the supported platform. |
-| **Windows, Linux** | Installers are published but have **not** been validated yet. |
+| **macOS (Apple silicon), Windows** | Tested. These are the supported platforms. |
+| **Linux** | Installers are published but have **not** been validated yet. |
 | **Web app, in-cluster / Helm deployment** | **Not supported** and not tested. |
 | **Experimental features** | Off by default, see below. |
 
